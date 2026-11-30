@@ -1,0 +1,565 @@
+---
+title: "Quiz K-means (clustering)"
+subtitle: "K-means, silueta y PCA en la segmentación de clientes"
+author: "German Eduardo De Armas Castaño (T00068765)"
+date: today
+lang: es
+jupyter: python3
+format:
+  pdf:
+    pdf-engine: xelatex
+    mainfont: "TeX Gyre Termes"      # Equivalente libre de Times New Roman (viene con TeX Live / TinyTeX)
+    monofont: "TeX Gyre Cursor"      # Equivalente libre de Courier New (fuente del código)
+    fontsize: 12pt
+    linestretch: 1.2
+    geometry:
+      - margin=2.5cm
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\},fontsize=\footnotesize}
+    number-sections: true
+    fig-align: center
+    fig-pos: "H"
+execute:
+  warning: false
+  echo: true                         # Requisito de validez: todo el código visible
+---
+
+# Preparación (común a todas las preguntas) {.unnumbered}
+
+El archivo describe a 60 clientes de un almacén con tres variables: `edad` (años), `ingreso` (ingreso mensual) y
+`visitas` (visitas al almacén por mes). No hay una variable objetivo, de modo que el problema es no supervisado.
+Con K-means se buscan grupos de clientes parecidos y se decide cuántos conviene formar; después, las tres variables
+se resumen con un análisis de componentes principales (PCA).
+
+El procedimiento sigue el enunciado. Las filas se ordenan por `id_cliente` y las variables se escalan en el orden
+`edad`, `ingreso`, `visitas` con un `StandardScaler` ajustado con todos los clientes. Para cada $k$ en 2, 3 y 4 se
+ajusta `KMeans(n_clusters=k, init=Z[:k], n_init=1)`, donde `Z[:k]` son las primeras $k$ filas de los datos
+escalados y ordenados. Como los centroides iniciales quedan fijos, el procedimiento es reproducible. Por último, se
+ajusta `PCA()` sobre los mismos datos escalados.
+
+```{python}
+#| label: parametros
+# ===================  PARÁMETROS DEL ENUNCIADO  ===================
+RUTA_CSV = "clientes_grupos.csv"
+COL_ID = "id_cliente"
+VARIABLES = ["edad", "ingreso", "visitas"]   # en este orden
+KS = [2, 3, 4]                   # números de grupos a comparar
+DECIMALES = 3
+# ==================================================================
+```
+
+```{python}
+#| label: librerias
+import logging
+logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+
+import numpy as np
+import pandas as pd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter
+from IPython.display import Markdown, display
+
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.metrics import silhouette_samples, silhouette_score
+from sklearn.preprocessing import StandardScaler
+
+# Estilo académico de las gráficas: tipografía serif (Times) y rejilla tenue
+mpl.rcParams.update({
+    "font.family": "serif",
+    "font.serif": ["Times New Roman", "Times", "Liberation Serif", "DejaVu Serif"],
+    "mathtext.fontset": "stix",
+    "font.size": 10, "axes.titlesize": 11, "axes.labelsize": 10,
+    "axes.spines.top": False, "axes.spines.right": False,
+    "axes.grid": True, "grid.alpha": 0.25, "grid.linestyle": "--",
+    "legend.frameon": False, "figure.dpi": 150, "savefig.bbox": "tight",
+})
+C_AZUL, C_ROJO, C_VERDE, C_GRIS = "#1F3A5F", "#B03A2E", "#2E7D32", "#6C757D"
+COLORES = [C_AZUL, C_ROJO, C_VERDE, C_GRIS]
+```
+
+Las funciones auxiliares siguientes fijan el número de decimales y escriben el porcentaje separado por un
+espacio, para que el texto, las tablas y las gráficas usen la misma notación.
+
+```{python}
+#| label: auxiliares
+def num(v, d=DECIMALES):
+    """Número con d decimales y signo menos tipográfico: num(-0.6312) -> '−0.631'."""
+    return f"{v:.{d}f}".replace("-", "−")
+
+def pct(v, d=1):
+    """Proporción como porcentaje con espacio: pct(0.685) -> '68.5 %'."""
+    return f"{num(100 * v, d)} %"
+
+def texto(md):
+    """Muestra texto Markdown generado por código (respuestas con sus números)."""
+    display(Markdown(md))
+
+def tabla(df, decimales=DECIMALES, index=False):
+    """DataFrame -> tabla Markdown centrada, con los decimales fijados en las columnas reales."""
+    d = df.reset_index() if index else df.copy()
+    if index:
+        d.columns = [df.index.name or ""] + list(df.columns)
+    for c in d.columns:
+        if pd.api.types.is_float_dtype(d[c]):
+            d[c] = d[c].map(lambda v: num(v, decimales))
+    cab = "| " + " | ".join(str(c) for c in d.columns) + " |"
+    anchos = [max(6, min(60, 3 + max(len(str(c)), *(len(str(v)) for v in d[c])))) for c in d.columns]
+    sep = "|" + "|".join(":" + "-" * w + ":" for w in anchos) + "|"
+    filas = ["| " + " | ".join(str(v) for v in r) + " |" for r in d.values]
+    return Markdown("\n".join([cab, sep] + filas))
+
+def unir(items):
+    """Une una lista en español: 'a', 'a y b', 'a, b y c'."""
+    items = list(items)
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " y " + items[-1]
+
+def combinacion(cargas):
+    """Escribe un componente como combinación lineal: '0.367·edad + 0.699·ingreso − …'."""
+    partes = [f"{num(abs(c))}·`{v}`" for c, v in zip(cargas, VARIABLES)]
+    signos = ["−" if c < 0 else "+" for c in cargas]
+    return ("−" if cargas[0] < 0 else "") + partes[0] + "".join(
+        f" {s} {p}" for s, p in zip(signos[1:], partes[1:]))
+
+def ejes_formato(ax, d=1):
+    """Etiquetas de ambos ejes con d decimales."""
+    fmt = FuncFormatter(lambda v, _: num(v, d))
+    ax.xaxis.set_major_formatter(fmt)
+    ax.yaxis.set_major_formatter(fmt)
+```
+
+## Carga e inspección del archivo {.unnumbered}
+
+El enunciado pide inspeccionar el archivo antes de leerlo. Por eso, primero se imprimen sus tres primeras líneas
+como texto plano, sin pasar por `read_csv`, y de ellas se deducen el separador y la existencia de una columna de
+índice.
+
+```{python}
+#| label: cargar-datos
+# Inspección previa: las primeras líneas se leen como texto plano
+with open(RUTA_CSV, encoding="utf-8") as f:
+    primeras = [next(f).rstrip() for _ in range(3)]
+print("\n".join(primeras))
+
+sep = ";" if primeras[0].count(";") > primeras[0].count(",") else ","
+col_indice = 0 if primeras[0].split(sep)[0] == "" else None   # cabecera con un primer campo vacío
+
+df = pd.read_csv(RUTA_CSV, sep=sep, index_col=col_indice)
+faltan = [c for c in [COL_ID] + VARIABLES if c not in df.columns]
+assert not faltan, f"Columnas ausentes en el CSV: {faltan}."
+n_faltantes = int(df[[COL_ID] + VARIABLES].isna().sum().sum())
+n_duplicados = int(df[COL_ID].duplicated().sum())
+print(df.dtypes)
+```
+
+```{python}
+#| label: lectura-explicada
+texto(f"Las líneas impresas muestran que el separador es `{sep}` y no la coma. Además, la cabecera empieza con un "
+      f"campo vacío, lo que indica una primera columna sin nombre que solo numera las filas. Por eso el archivo se "
+      f"leyó con `sep='{sep}'` e `index_col={col_indice}`. Con los valores por defecto de `read_csv`, cada fila "
+      f"habría quedado como un único texto en una sola columna. Sin declarar el índice, se habría colado una columna "
+      f"`Unnamed: 0` que K-means habría tratado como una variable más. Con esos parámetros quedaron {len(df)} "
+      f"clientes, {n_faltantes} valores faltantes y {n_duplicados} identificadores repetidos, y las tres variables se "
+      f"leyeron como enteros (`{df['ingreso'].dtype}`).")
+```
+
+```{python}
+#| label: tbl-descriptivos
+#| tbl-cap: "Estadísticos descriptivos de las variables (todos los clientes)."
+desc = df[VARIABLES].describe().T
+desc.index.name = "Variable"
+desc = desc.rename(columns={"count": "n", "mean": "Media", "std": "Desv. est.", "min": "Mín.",
+                            "25%": "Q1", "50%": "Mediana", "75%": "Q3", "max": "Máx."})
+desc["n"] = desc["n"].astype(int)
+tabla(desc, decimales=2, index=True)
+```
+
+```{python}
+#| label: interpretacion-descriptivos
+texto(f"La tabla justifica el escalado. La desviación estándar del `ingreso` es "
+      f"{num(desc.loc['ingreso', 'Desv. est.'], 0)}, frente a {num(desc.loc['edad', 'Desv. est.'], 1)} en `edad` y "
+      f"{num(desc.loc['visitas', 'Desv. est.'], 1)} en `visitas`. K-means agrupa por distancia euclidiana, de modo "
+      f"que, sin escalar, una diferencia de 100 unidades de ingreso pesaría lo mismo que una de 100 años de edad. "
+      f"En consecuencia, los grupos se formarían casi solo por ingreso.")
+```
+
+## Orden y escalado {.unnumbered}
+
+```{python}
+#| label: escalado
+# 1. Ordenar por id_cliente y escalar en el orden edad, ingreso, visitas (scaler ajustado con todos)
+df = df.sort_values(COL_ID, kind="stable").reset_index(drop=True)
+escalador = StandardScaler().fit(df[VARIABLES].to_numpy())
+Z = escalador.transform(df[VARIABLES].to_numpy())
+
+print("Primeras filas escaladas (centroides iniciales):")
+print(pd.DataFrame(Z[:max(KS)], columns=VARIABLES, index=df[COL_ID].iloc[:max(KS)]).round(4))
+print("Medias:", Z.mean(axis=0).round(10), "  Desv.:", Z.std(axis=0).round(10))
+```
+
+```{python}
+#| label: explicacion-escalado
+iniciales = unir([f"`{c}`" for c in df[COL_ID].iloc[:max(KS)]])
+texto(f"`StandardScaler` resta a cada variable su media y la divide por su desviación estándar. Las tres variables "
+      f"quedan con media 0 y desviación 1, como confirma la salida, y pesan lo mismo en la distancia. Ajustarlo con "
+      f"todos los clientes es correcto en este caso, porque el análisis describe a los mismos {len(df)} clientes. "
+      f"No hay un conjunto de prueba que proteger de la fuga de información. El orden de las "
+      f"filas sí importa, porque los centroides iniciales son las primeras filas de `Z`. Los clientes {iniciales} "
+      f"son, por lo tanto, los puntos de partida, y con otro orden K-means podría converger a otra solución.")
+```
+
+# K-means para k = 2, 3 y 4
+
+K-means reparte los clientes en $k$ grupos alternando dos pasos: asigna cada cliente al centroide más cercano y
+desplaza cada centroide al promedio de sus clientes, hasta que las asignaciones dejan de cambiar. El criterio que
+minimiza es la suma de cuadrados dentro de los grupos (WCSS, `inertia_` en scikit-learn):
+
+$$\text{WCSS} = \sum_{j=1}^{k} \sum_{i \in G_j} \lVert z_i - \mu_j \rVert^2,$$
+
+donde $\mu_j$ es el centroide del grupo $G_j$. Con `init=Z[:k]` y `n_init=1`, el algoritmo arranca una sola vez
+desde centroides fijos; el resultado, por lo tanto, no depende de ninguna semilla aleatoria.
+
+```{python}
+#| label: kmeans
+# 2. KMeans con init = primeras k filas de Z, una sola inicialización
+modelos, etiquetas, wcss, silueta = {}, {}, {}, {}
+for k in KS:
+    km = KMeans(n_clusters=k, init=Z[:k], n_init=1).fit(Z)
+    modelos[k] = km
+    etiquetas[k] = km.labels_
+    wcss[k] = km.inertia_
+    silueta[k] = silhouette_score(Z, km.labels_)
+
+# Comprobación manual del WCSS de k = 2 con la fórmula anterior
+centros_2 = modelos[2].cluster_centers_
+wcss_manual = sum(((Z[etiquetas[2] == g] - centros_2[g]) ** 2).sum() for g in range(2))
+print(f"WCSS k=2 (sklearn): {wcss[2]:.4f}   |   WCSS k=2 (manual): {wcss_manual:.4f}")
+
+k_sil = max(silueta, key=silueta.get)
+res = pd.DataFrame({"k": KS,
+                    "WCSS": [wcss[k] for k in KS],
+                    "Silueta media": [silueta[k] for k in KS],
+                    "Tamaños de grupo": [" / ".join(map(str, np.bincount(etiquetas[k]))) for k in KS]})
+```
+
+```{python}
+#| label: tbl-kmeans
+#| tbl-cap: "WCSS y silueta media de K-means según el número de grupos."
+tabla(res)
+```
+
+## WCSS con k = 2 y k = 3 (preguntas a y b)
+
+```{python}
+#| label: respuesta-ab
+caida_23 = (wcss[2] - wcss[3]) / wcss[2]
+caida_34 = (wcss[3] - wcss[4]) / wcss[3]
+texto(f"**a.** El WCSS con $k=2$ es **{num(wcss[2], 2)}**. El cálculo manual con la fórmula anterior da el mismo "
+      f"valor ({num(wcss_manual, 2)}).\n\n"
+      f"**b.** El WCSS con $k=3$ es **{num(wcss[3], 2)}**.\n\n"
+      f"Pasar de dos a tres grupos reduce el WCSS en un {pct(caida_23)}; pasar de tres a cuatro solo lo reduce en un "
+      f"{pct(caida_34)}, de {num(wcss[3], 2)} a {num(wcss[4], 2)}.")
+```
+
+El WCSS siempre disminuye al agregar grupos, porque con más centroides cada cliente queda más cerca de alguno; con
+un grupo por cliente, valdría 0. Por esa razón no se escoge el $k$ con menor WCSS, sino el *codo*: el punto a
+partir del cual un grupo adicional ya no reduce de forma apreciable la dispersión.
+
+```{python}
+#| label: fig-codo
+#| fig-cap: "WCSS y silueta media en función del número de grupos."
+#| fig-width: 6.5
+#| fig-height: 3
+fig, (ax_w, ax_s) = plt.subplots(1, 2, figsize=(6.5, 3))
+
+ax_w.plot(KS, [wcss[k] for k in KS], marker="o", color=C_AZUL)
+for k in KS:
+    ax_w.annotate(num(wcss[k], 2), (k, wcss[k]), textcoords="offset points", xytext=(6, 4), fontsize=8)
+ax_w.set(xticks=KS, xlabel="Número de grupos (k)", ylabel="WCSS", title="Método del codo")
+ax_w.yaxis.set_major_formatter(FuncFormatter(lambda v, _: num(v, 0)))
+
+ax_s.plot(KS, [silueta[k] for k in KS], marker="s", color=C_ROJO)
+ax_s.scatter([k_sil], [silueta[k_sil]], s=120, facecolors="none", edgecolors="black", zorder=3)
+for k in KS:
+    ax_s.annotate(num(silueta[k]), (k, silueta[k]), textcoords="offset points", xytext=(6, -10), fontsize=8)
+ax_s.set(xticks=KS, xlabel="Número de grupos (k)", ylabel="Silueta media", title="Silueta")
+ax_s.yaxis.set_major_formatter(FuncFormatter(lambda v, _: num(v, 2)))
+
+plt.tight_layout()
+plt.show()
+```
+
+## Silueta media con k = 2, 3 y 4 (preguntas c, d y e)
+
+Para cada cliente $i$, la silueta compara $a(i)$, la distancia media a los clientes de su propio grupo, con
+$b(i)$, la distancia media a los clientes del grupo vecino más cercano:
+
+$$s(i) = \frac{b(i) - a(i)}{\max\{a(i),\, b(i)\}}, \qquad -1 \le s(i) \le 1.$$
+
+La silueta media es el promedio de $s(i)$ sobre todos los clientes. Se calcula con `silhouette_score` sobre los
+datos escalados, que son los mismos con los que K-means formó los grupos.
+
+```{python}
+#| label: respuesta-cde
+texto(f"**c.** La silueta media con $k=2$ es **{num(silueta[2])}**.\n\n"
+      f"**d.** La silueta media con $k=3$ es **{num(silueta[3])}**.\n\n"
+      f"**e.** La silueta media con $k=4$ es **{num(silueta[4])}**.")
+```
+
+```{python}
+#| label: fig-silueta
+#| fig-cap: "Silueta de cada cliente según el número de grupos (la línea punteada marca la silueta media)."
+#| fig-width: 6.8
+#| fig-height: 3.2
+fig, axs = plt.subplots(1, len(KS), figsize=(6.8, 3.2), sharex=True)
+for ax, k in zip(axs, KS):
+    s = silhouette_samples(Z, etiquetas[k])
+    y0 = 0
+    for g in range(k):
+        sg = np.sort(s[etiquetas[k] == g])
+        ax.fill_betweenx(np.arange(y0, y0 + len(sg)), 0, sg, color=COLORES[g], alpha=0.75)
+        y0 += len(sg) + 2                      # hueco entre grupos
+    ax.axvline(silueta[k], color="black", ls=":", lw=1)
+    ax.set_title(f"k = {k} (media {num(silueta[k])})", fontsize=9)
+    ax.set_yticks([])
+    ax.set_xlabel("s(i)")
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: num(v, 1)))
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: interpretacion-silueta
+s_ind = {k: silhouette_samples(Z, etiquetas[k]) for k in KS}
+negativos = {k: int((s_ind[k] < 0).sum()) for k in KS}
+peor_grupo = {k: min(s_ind[k][etiquetas[k] == g].mean() for g in range(k)) for k in KS}
+texto(f"Cada franja de la figura reúne las siluetas de un grupo, ordenadas de menor a mayor. El número de clientes "
+      f"con silueta negativa es {negativos[2]} con $k=2$, {negativos[3]} con $k=3$ y {negativos[4]} con $k=4$. Una "
+      f"silueta negativa indica que el cliente está, en promedio, más cerca del grupo vecino que del propio y que, "
+      f"probablemente, quedó mal asignado. La silueta media del grupo más débil también favorece a $k=3$: vale "
+      f"{num(peor_grupo[3])}, frente a {num(peor_grupo[2])} con $k=2$ y {num(peor_grupo[4])} con $k=4$.")
+```
+
+## ¿Qué k elige la silueta? (pregunta f)
+
+Para justificar la elección conviene ver qué ocurre con los grupos al cambiar $k$. Las tablas siguientes cruzan la
+partición de $k=3$ con las de $k=2$ y $k=4$.
+
+```{python}
+#| label: cruces
+cruce_2 = pd.crosstab(etiquetas[3], etiquetas[2], rownames=["k=3"], colnames=["k=2"])
+cruce_4 = pd.crosstab(etiquetas[3], etiquetas[4], rownames=["k=3"], colnames=["k=4"])
+print(cruce_2, "\n")
+print(cruce_4)
+
+# Grupos de k=3 que caen en el mismo grupo de k=2 (fusión) y grupo de k=3 repartido en k=4 (división)
+destino = cruce_2.idxmax(axis=1)
+fusionados = destino[destino.duplicated(keep=False)].index.tolist()
+dividido = (cruce_4 > 0).sum(axis=1).idxmax()
+partes = cruce_4.loc[dividido][cruce_4.loc[dividido] > 0]
+```
+
+```{python}
+#| label: respuesta-f
+otros = [k for k in KS if k != k_sil]
+texto(f"**f.** La silueta elige **$k={k_sil}$**, el número de grupos con la silueta media más alta "
+      f"({num(silueta[k_sil])}, frente a " + unir([f"{num(silueta[k])} con $k={k}$" for k in otros]) + ").\n\n"
+      f"Los cruces explican el resultado. Con $k=2$ se fusionan los grupos {unir([str(g) for g in fusionados])} de "
+      f"$k=3$, que tienen perfiles distintos (tabla siguiente); la cohesión empeora y la silueta baja. Con $k=4$, el "
+      f"grupo {dividido} de $k=3$ se divide en dos partes de {unir([str(n) for n in partes])} clientes. Los clientes "
+      f"cercanos al nuevo corte tienen ahora un grupo vecino muy próximo, y eso reduce su silueta. La elección "
+      f"coincide con el codo del WCSS: la gran caída ocurre al pasar a $k=3$ y después la curva casi se aplana.")
+```
+
+Los grupos solo son útiles si se pueden describir en las unidades originales. La tabla siguiente muestra el
+promedio de cada variable en los grupos de $k$ = `{python} k_sil`.
+
+```{python}
+#| label: tbl-perfiles
+#| tbl-cap: "Perfil de los grupos elegidos por la silueta (promedios en unidades originales)."
+perfil = df[VARIABLES].assign(Grupo=etiquetas[k_sil]).groupby("Grupo").mean()
+perfil.insert(0, "Clientes", np.bincount(etiquetas[k_sil]))
+perfil.index = [f"Grupo {g}" for g in perfil.index]
+perfil.index.name = "Grupo"
+tabla(perfil, decimales=1, index=True)
+```
+
+```{python}
+#| label: interpretacion-perfiles
+frases = [f"El {g.lower()} ({int(f['Clientes'])} clientes) tiene en promedio {num(f['edad'], 0)} años, un "
+          f"ingreso de {num(f['ingreso'], 0)} y {num(f['visitas'], 1)} visitas al mes."
+          for g, f in perfil.iterrows()]
+g_top = perfil["visitas"].idxmax()
+g_may = perfil["edad"].idxmax()
+g_jov = perfil["edad"].idxmin()
+texto("Cada grupo tiene un perfil reconocible. " + " ".join(frases) + " "
+      f"El {g_top.lower()} reúne el mayor ingreso y la mayor frecuencia de visitas, de modo que es probable que "
+      f"concentre la mayor parte de las ventas. El archivo, sin embargo, no incluye el gasto para confirmarlo. El "
+      f"{g_may.lower()} corresponde a los clientes de más edad, que visitan poco el almacén, y el {g_jov.lower()}, "
+      f"a los más jóvenes, con el ingreso más bajo.")
+```
+
+# Análisis de componentes principales
+
+El PCA construye nuevas direcciones, combinaciones lineales de las variables escaladas, que recogen la mayor
+varianza posible. El primer componente es la dirección en la que los clientes más se diferencian; el segundo es la
+de mayor varianza entre las perpendiculares al primero, y así sucesivamente. Se ajusta sobre los datos escalados
+porque, sin escalar, el `ingreso` acapararía casi toda la varianza solo por la magnitud de sus unidades.
+
+```{python}
+#| label: pca
+# 3. PCA sobre los mismos datos escalados
+pca = PCA().fit(Z)
+var_exp = pca.explained_variance_ratio_
+var_acum = np.cumsum(var_exp)
+scores = pca.transform(Z)
+
+i_ingreso = VARIABLES.index("ingreso")
+assert i_ingreso == 1                                 # el enunciado pide components_[0, 1]
+carga_ingreso = pca.components_[0, i_ingreso]
+
+print("Varianza explicada:  ", var_exp.round(4))
+print("Varianza acumulada:  ", var_acum.round(4))
+print("components_:\n", pd.DataFrame(pca.components_, columns=VARIABLES,
+                                     index=[f"PC{i + 1}" for i in range(len(VARIABLES))]).round(4))
+```
+
+```{python}
+#| label: tbl-pca
+#| tbl-cap: "Varianza explicada y cargas de cada componente principal."
+t_pca = pd.DataFrame(pca.components_, columns=[f"Carga `{v}`" for v in VARIABLES],
+                     index=[f"PC{i + 1}" for i in range(len(VARIABLES))])
+t_pca.insert(0, "Varianza explicada", var_exp)
+t_pca.insert(1, "Acumulada", var_acum)
+t_pca.index.name = "Componente"
+tabla(t_pca, index=True)
+```
+
+## Varianza explicada (preguntas g y h)
+
+```{python}
+#| label: respuesta-gh
+texto(f"**g.** El primer componente explica una proporción de **{num(var_exp[0])}** de la varianza total.\n\n"
+      f"**h.** Los dos primeros componentes explican juntos una proporción acumulada de **{num(var_acum[1])}** "
+      f"({num(var_exp[0])} + {num(var_exp[1])}).\n\n"
+      f"Así, el plano de los dos primeros componentes conserva el {pct(var_acum[1])} de la varianza de las tres "
+      f"variables y deja fuera solo el {pct(1 - var_acum[1])}. Por eso es una representación adecuada para "
+      f"visualizar los grupos.")
+```
+
+## Carga del ingreso en el primer componente (pregunta i)
+
+```{python}
+#| label: respuesta-i
+pc1 = pca.components_[0]
+resto = sorted(((c, v) for c, v in zip(pc1, VARIABLES) if v != "ingreso"), key=lambda t: -abs(t[0]))
+mismo_signo = bool((pc1 > 0).all() or (pc1 < 0).all())
+lectura = (" Como las tres cargas tienen el mismo signo, el componente funciona como un índice de actividad "
+           "del cliente. Sus valores altos corresponden a clientes con más ingreso, más visitas y algo más de edad."
+           if mismo_signo else "")
+texto(f"**i.** La carga del `ingreso` en el primer componente, `components_[0, 1]`, es **{num(carga_ingreso)}**.\n\n"
+      f"El primer componente es PC1 = {combinacion(pc1)}. El `ingreso` es la variable con mayor carga en valor "
+      f"absoluto, seguida de " + unir([f"`{v}` ({num(c)})" for c, v in resto]) + "." + lectura)
+```
+
+El signo de un componente es arbitrario: si se multiplican todas sus cargas por $-1$, el componente explica
+exactamente la misma varianza. El valor reportado es el que entrega `PCA()` de scikit-learn sobre estos datos, y la
+interpretación se apoya en si las cargas comparten signo, no en el signo de una carga aislada.
+
+```{python}
+#| label: fig-pca
+#| fig-cap: "Clientes en el plano de los dos primeros componentes, coloreados según el grupo elegido por la silueta. Las flechas representan las cargas de cada variable."
+#| fig-width: 5.5
+#| fig-height: 4.2
+fig, ax = plt.subplots(figsize=(5.5, 4.2))
+for g in range(k_sil):
+    m = etiquetas[k_sil] == g
+    ax.scatter(scores[m, 0], scores[m, 1], s=22, color=COLORES[g], alpha=0.8, label=f"Grupo {g}")
+
+centroides_pc = pca.transform(modelos[k_sil].cluster_centers_)
+ax.scatter(centroides_pc[:, 0], centroides_pc[:, 1], marker="X", s=140, color="black", label="Centroides")
+
+escala = 0.8 * np.abs(scores[:, :2]).max()          # flechas de cargas a la escala de los puntos
+for v, (c1, c2) in zip(VARIABLES, pca.components_[:2].T):
+    ax.annotate("", xy=(c1 * escala, c2 * escala), xytext=(0, 0),
+                arrowprops=dict(arrowstyle="->", color=C_GRIS, lw=1.2))
+    ax.text(c1 * escala * 1.1, c2 * escala * 1.1, v, color=C_GRIS, fontsize=9)
+
+ax.set_xlabel(f"PC1 ({pct(var_exp[0])} de la varianza)")
+ax.set_ylabel(f"PC2 ({pct(var_exp[1])} de la varianza)")
+ejes_formato(ax)
+ax.legend(fontsize=8, loc="best")
+plt.show()
+```
+
+```{python}
+#| label: interpretacion-pca
+pc2 = pca.components_[1]
+var_debil = VARIABLES[int(np.argmin(np.abs(pc2)))]
+texto(f"En el plano de los dos primeros componentes, los {k_sil} grupos aparecen separados y sin solapamiento, lo "
+      f"que respalda de forma visual la elección de la silueta. El PC1 ordena a los clientes según su actividad "
+      f"general y separa al {g_top.lower()} del {g_jov.lower()}. El PC2 es {combinacion(pc2)}: contrapone la `edad` "
+      f"a las `visitas`, mientras que el `{var_debil}` casi no participa ({num(pc2[VARIABLES.index(var_debil)])}). "
+      f"Por eso el PC2 aísla al {g_may.lower()}, formado por clientes mayores que visitan poco el almacén.")
+```
+
+# ¿Qué mide la silueta y por qué sirve para elegir k? (pregunta j)
+
+```{python}
+#| label: respuesta-j
+texto(f"**j.** La silueta mide qué tan bien encaja cada cliente en su grupo comparando dos distancias medias. La "
+      f"primera, $a(i)$, es la distancia a los clientes de su propio grupo y expresa la cohesión. La segunda, $b(i)$, "
+      f"es la distancia a los clientes del grupo vecino más cercano y expresa la separación. Con "
+      f"$s(i) = (b - a)/\\max(a, b)$, un valor "
+      f"cercano a 1 indica que el cliente está mucho más cerca de su grupo que del vecino. Un valor cercano a 0 "
+      f"indica que está en la frontera entre dos grupos, y un valor negativo, que probablemente quedó en el grupo "
+      f"equivocado. La silueta media resume la calidad de toda la partición en un solo número.\n\n"
+      f"La silueta sirve para elegir $k$ porque, a diferencia del WCSS, no mejora de forma automática al agregar "
+      f"grupos. El WCSS solo mide la cohesión y siempre disminuye (aquí pasa de {num(wcss[2], 2)} a "
+      f"{num(wcss[3], 2)} y a {num(wcss[4], 2)}), así que favorecería el mayor $k$ posible. La silueta, en cambio, "
+      f"penaliza dividir un grupo homogéneo: los clientes que quedan a ambos lados del corte tienen un vecino muy "
+      f"próximo, su $b(i)$ disminuye y su silueta también. Por lo tanto, se escoge el $k$ con la silueta media más "
+      f"alta, que en este caso es $k={k_sil}$ ({num(silueta[k_sil])}).")
+```
+
+# Resumen de respuestas {.unnumbered}
+
+```{python}
+#| label: tbl-resumen
+#| tbl-cap: "Respuestas numéricas del quiz."
+tabla(pd.DataFrame([
+    ("a. WCSS con k = 2", num(wcss[2], 2)),
+    ("b. WCSS con k = 3", num(wcss[3], 2)),
+    ("c. Silueta media con k = 2", num(silueta[2])),
+    ("d. Silueta media con k = 3", num(silueta[3])),
+    ("e. Silueta media con k = 4", num(silueta[4])),
+    ("f. k que elige la silueta", str(k_sil)),
+    ("g. Varianza explicada por el primer componente", num(var_exp[0])),
+    ("h. Varianza acumulada de los dos primeros componentes", num(var_acum[1])),
+    ("i. Carga del ingreso en el primer componente, components_[0, 1]", num(carga_ingreso)),
+], columns=["Pregunta", "Respuesta"]))
+```
+
+# Conclusiones {.unnumbered}
+
+```{python}
+#| label: conclusiones
+par1 = (f"Entre las particiones evaluadas, la de {k_sil} grupos es la más adecuada para estos {len(df)} clientes. "
+        f"Tiene la mayor silueta media ({num(silueta[k_sil])}) y coincide con el codo del WCSS, que cae de "
+        f"{num(wcss[2], 2)} a "
+        f"{num(wcss[3], 2)} al pasar a tres grupos y apenas baja a {num(wcss[4], 2)} con cuatro. Los grupos "
+        f"corresponden a clientes jóvenes de ingreso bajo, a clientes mayores que visitan poco el almacén y a "
+        f"clientes de ingreso alto que lo visitan con frecuencia.")
+par2 = (f"El PCA confirma esa estructura. El primer componente explica el {pct(var_exp[0])} de la varianza, con el "
+        f"`ingreso` como variable de mayor carga ({num(carga_ingreso)}), y los dos primeros alcanzan el "
+        f"{pct(var_acum[1])}. En ese plano, los grupos de K-means aparecen separados sin necesidad de las tres "
+        f"dimensiones originales.")
+par3 = ("Estos resultados dependen de dos decisiones previas. La lectura del archivo con el separador y el índice "
+        "correctos evitó agrupar por el número de fila, y el escalado impidió que el ingreso dominara la distancia. "
+        "Además, como los centroides iniciales son las primeras filas ordenadas, otra inicialización podría producir "
+        "una partición distinta.")
+texto("\n\n".join([par1, par2, par3]))
+```

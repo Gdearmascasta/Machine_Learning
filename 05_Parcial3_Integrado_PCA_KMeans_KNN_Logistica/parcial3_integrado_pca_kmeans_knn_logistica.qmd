@@ -1,0 +1,613 @@
+---
+title: "Parcial de laboratorio de aprendizaje automático"
+subtitle: "PCA, K-means con centroides dados y clasificación (KNN y regresión logística) en los clientes de un almacén"
+author: "German Eduardo De Armas Castaño (T00068765)"
+date: today
+lang: es
+jupyter: python3
+format:
+  pdf:
+    pdf-engine: xelatex
+    mainfont: "TeX Gyre Termes"
+    monofont: "TeX Gyre Cursor"
+    fontsize: 12pt
+    linestretch: 1.2
+    geometry:
+      - margin=2.5cm
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \AtBeginDocument{\ifdefined\spanishplainpercent\spanishplainpercent\fi}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\},fontsize=\footnotesize}
+    number-sections: true
+    fig-align: center
+    fig-pos: "H"
+    tbl-cap-location: top
+execute:
+  warning: false
+  echo: true
+---
+
+# Preparación (común a todas las preguntas) {.unnumbered}
+
+El archivo describe a 100 clientes de un almacén con seis variables (`edad`, `ingreso`, `gasto`, `visitas`,
+`antiguedad` y `pct_online`), la respuesta a la última campaña (`responde`, 1 si aceptó la oferta) y la columna
+`conjunto`, que asigna cada cliente al entrenamiento o a la prueba. La secuencia es la del parcial final:
+componentes principales, luego clustering y luego clasificación. Cada etapa usa como entrada la salida de la
+anterior, de modo que un error en el PCA se propaga al K-means y a los clasificadores.
+
+La regla que atraviesa todo el documento es que **todo lo que se ajusta se ajusta solo con el entrenamiento**: el
+escalador, el PCA, el K-means y los dos clasificadores. La prueba solo se transforma o se predice con esos objetos
+ya ajustados. Si el escalador o el PCA se ajustaran con los 100 clientes, la media, la desviación y las
+direcciones de los componentes incorporarían información de la prueba, y las métricas de la pregunta 4 serían
+optimistas (fuga de datos).
+
+```{python}
+#| label: parametros
+# ===================  PARÁMETROS DEL ENUNCIADO  ===================
+RUTA_CSV = "clientes_acp_kmeans_knn.csv"
+COL_ID, COL_Y, COL_CONJ = "id_cliente", "responde", "conjunto"
+VARIABLES = ["edad", "ingreso", "gasto", "visitas", "antiguedad", "pct_online"]   # en este orden
+
+J_CARGA = 4                                  # pregunta c: antiguedad
+CLIENTE_PUNTAJE = "C358"                     # pregunta d (prueba)
+CENTROS_INI = ["C219", "C890", "C510"]       # pregunta 3, en ese orden
+CLIENTE_GRUPO = "C617"                       # preguntas e y g
+K_VECINOS = 5                                # pregunta 4
+DECIMALES = 3
+# ==================================================================
+```
+
+```{python}
+#| label: librerias
+import numpy as np
+import pandas as pd
+import sklearn
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
+from matplotlib.ticker import FuncFormatter
+from IPython.display import Markdown, display
+
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
+                             precision_score, recall_score)
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.preprocessing import StandardScaler
+
+# Estilo académico de las gráficas: tipografía serif y rejilla tenue
+plt.rcParams.update({"font.family": "serif", "font.size": 10, "axes.grid": True,
+                     "grid.alpha": 0.25, "axes.spines.top": False,
+                     "axes.spines.right": False, "figure.dpi": 150})
+COLORES = ["#1F3A5F", "#B03A2E", "#2E7D32"]
+```
+
+```{python}
+#| label: auxiliares
+def num(v, d=DECIMALES, signo=False):
+    """Número con d decimales, coma decimal y signo menos tipográfico: num(-0.84055) -> '−0,841'."""
+    s = f"{abs(v):.{d}f}".replace(".", ",")
+    if round(v, d) < 0:
+        return "−" + s
+    return ("+" if signo and round(v, d) > 0 else "") + s
+
+def num_m(v, d=DECIMALES):
+    """Igual que num, pero para modo matemático de LaTeX (coma sin espacio y guion como signo)."""
+    return f"{v:.{d}f}".replace(".", "{,}")
+
+def pct(v, d=1):
+    """Proporción como porcentaje con espacio: pct(0.51) -> '51,0 %'."""
+    return f"{num(100 * v, d)}\N{NO-BREAK SPACE}%"
+
+def texto(md):
+    """Muestra texto Markdown generado por código (respuestas con sus números)."""
+    display(Markdown(md))
+
+def tabla(df, decimales=DECIMALES, index=False):
+    """DataFrame -> tabla Markdown con coma decimal en las columnas reales."""
+    d = df.reset_index() if index else df.copy()
+    if index:
+        d.columns = [df.index.name or ""] + list(df.columns)
+    for c in d.columns:
+        if pd.api.types.is_float_dtype(d[c]):
+            d[c] = d[c].map(lambda v: num(v, decimales))
+    cab = "| " + " | ".join(str(c) for c in d.columns) + " |"
+    sep = "|" + "|".join(":---:" for _ in d.columns) + "|"
+    filas = ["| " + " | ".join(str(v) for v in r) + " |" for r in d.values]
+    return Markdown("\n".join([cab, sep] + filas))
+
+def unir(items):
+    """Une una lista en español: 'a', 'a y b', 'a, b y c'."""
+    items = list(items)
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " y " + items[-1]
+
+def ejes_formato(ax, dx=1, dy=1):
+    """Etiquetas de los ejes con coma decimal."""
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: num(v, dx)))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: num(v, dy)))
+
+def fila_de(datos, cliente):
+    """Posición de un cliente en un DataFrame (falla si no aparece exactamente una vez)."""
+    pos = np.flatnonzero(datos[COL_ID].astype(str).eq(cliente).to_numpy())
+    assert len(pos) == 1, f"El cliente {cliente} no aparece exactamente una vez."
+    return int(pos[0])
+```
+
+## Carga e inspección del archivo {.unnumbered}
+
+El enunciado pide inspeccionar el archivo antes de leerlo. Las primeras líneas se imprimen como texto plano y de
+ellas se deducen el separador y la columna de índice sin nombre.
+
+```{python}
+#| label: cargar-datos
+with open(RUTA_CSV, encoding="utf-8") as f:
+    primeras = [next(f).rstrip() for _ in range(3)]
+print("\n".join(primeras))
+
+sep = ";" if primeras[0].count(";") > primeras[0].count(",") else ","
+col_indice = 0 if primeras[0].split(sep)[0] == "" else None   # cabecera con un primer campo vacío
+
+df = pd.read_csv(RUTA_CSV, sep=sep, index_col=col_indice)
+faltan = [c for c in [COL_ID, COL_Y, COL_CONJ] + VARIABLES if c not in df.columns]
+assert not faltan, f"Columnas ausentes en el CSV: {faltan}."
+assert set(df[COL_Y].unique()) <= {0, 1}, "La respuesta debe ser 0/1."
+assert set(df[COL_CONJ].unique()) == {"entrenamiento", "prueba"}, "Valores inesperados en 'conjunto'."
+print(df.dtypes)
+print("Filas:", len(df), "| faltantes:", int(df.isna().sum().sum()),
+      "| id repetidos:", int(df[COL_ID].duplicated().sum()))
+```
+
+```{python}
+#| label: lectura-explicada
+texto(f"El separador es `{sep}` y la cabecera empieza con un campo vacío, es decir, una columna que solo numera "
+      f"las filas. Si se leyera con la coma por defecto, todo quedaría en una sola columna; si no se indicara "
+      f"`index_col={col_indice}`, aparecería una columna `Unnamed: 0` que podría colarse entre las variables. "
+      f"Por eso el archivo se leyó con `sep='{sep}'` e `index_col={col_indice}`. Quedaron {len(df)} clientes, "
+      f"sin datos faltantes ni identificadores repetidos, y las seis variables son numéricas.")
+```
+
+```{python}
+#| label: tbl-descriptivos
+#| tbl-cap: "Estadísticos descriptivos de las seis variables (los 100 clientes)."
+desc = df[VARIABLES].describe().T[["mean", "std", "min", "50%", "max"]]
+desc.columns = ["Media", "Desv. est.", "Mínimo", "Mediana", "Máximo"]
+desc.index.name = "Variable"
+tabla(desc, 1, index=True)
+```
+
+```{python}
+#| label: anomalias
+anom = df[(df["edad"] < 18) | (df["gasto"] < 0)]
+print(anom[[COL_ID] + VARIABLES + [COL_CONJ]].to_string(index=False))
+```
+
+```{python}
+#| label: interpretacion-descriptivos
+desc_anom = unir([f"{r[COL_ID]} (edad {r['edad']}, gasto {r['gasto']})" for _, r in anom.iterrows()])
+texto(f"Las escalas son muy distintas: el ingreso tiene una desviación de {num(desc.loc['ingreso', 'Desv. est.'], 1)} "
+      f"y las visitas, de {num(desc.loc['visitas', 'Desv. est.'], 1)}. Sin estandarizar, el PCA y el K-means "
+      f"quedarían dominados por el ingreso y el gasto, porque ambos dependen de varianzas y distancias en "
+      f"unidades originales; eso justifica el `StandardScaler` que pide el enunciado.\n\n"
+      f"La inspección también muestra dos registros poco plausibles: {desc_anom}. Un cliente de 13 años con "
+      f"ingreso propio o un gasto negativo sugieren errores de captura (el gasto negativo podría ser una "
+      f"devolución). Se conservan porque el enunciado fija el conjunto de datos y las respuestas dependen de "
+      f"usar los 100 clientes tal como vienen; eliminarlos cambiaría el escalador, el PCA y todo lo que sigue. "
+      f"Conviene, sin embargo, tenerlos presentes: {CLIENTE_GRUPO}, el cliente de referencia de las preguntas "
+      f"e y g, es justamente el de 13 años.")
+```
+
+# Paso 1: orden y partición
+
+```{python}
+#| label: particion
+df = df.sort_values(COL_ID).reset_index(drop=True)
+train = df[df[COL_CONJ] == "entrenamiento"].reset_index(drop=True)
+test = df[df[COL_CONJ] == "prueba"].reset_index(drop=True)
+assert len(train) + len(test) == len(df)
+```
+
+```{python}
+#| label: tbl-particion
+#| tbl-cap: "Tamaño de cada conjunto y proporción de clientes que respondieron a la campaña."
+part = pd.DataFrame({"Conjunto": ["Entrenamiento", "Prueba"],
+                     "Clientes": [len(train), len(test)],
+                     "Respondieron": [int(train[COL_Y].sum()), int(test[COL_Y].sum())],
+                     "Proporción": [train[COL_Y].mean(), test[COL_Y].mean()]})
+tabla(part)
+```
+
+```{python}
+#| label: particion-texto
+texto(f"El orden por `{COL_ID}` se aplica antes de partir, de modo que las filas de cada conjunto quedan en el "
+      f"orden que pide el enunciado. La partición no es estratificada: en el entrenamiento respondió el "
+      f"{pct(train[COL_Y].mean())} de los clientes y en la prueba solo el {pct(test[COL_Y].mean())}. Con "
+      f"{len(test)} clientes de prueba, cada acierto o error mueve las métricas varios puntos, así que los "
+      f"resultados de la pregunta 4 deben leerse con esa incertidumbre.")
+```
+
+# Paso 2: componentes principales (preguntas a–d)
+
+El `StandardScaler` y el `PCA(n_components=2)` se ajustan con el entrenamiento; la prueba solo se transforma. Para
+cada variable $x_j$, el escalador calcula $z_j = (x_j - \bar{x}_j)/s_j$ con la media y la desviación del
+entrenamiento (denominador $n$). Cada componente es una combinación lineal de las variables estandarizadas,
+$\text{CP}_k = \sum_j w_{kj}\, z_j$, donde los pesos $w_{kj}$ son las cargas que guarda `components_[k, j]`.
+
+```{python}
+#| label: pca
+escalador = StandardScaler().fit(train[VARIABLES])
+X_train = escalador.transform(train[VARIABLES])
+X_test = escalador.transform(test[VARIABLES])          # sin volver a ajustar
+
+pca = PCA(n_components=2).fit(X_train)
+Z_train = pca.transform(X_train)
+Z_test = pca.transform(X_test)                        # sin volver a ajustar
+
+resp_a = pca.explained_variance_ratio_[0]
+resp_b = pca.explained_variance_ratio_.sum()
+resp_c = pca.components_[0, J_CARGA]
+i_d = fila_de(test, CLIENTE_PUNTAJE)
+resp_d = Z_test[i_d, 1]
+
+# Comprobación manual del puntaje de la pregunta d: (z − media del PCA) · cargas del CP2
+manual_d = (X_test[i_d] - pca.mean_) @ pca.components_[1]
+assert np.isclose(manual_d, resp_d)
+
+# PCA completo (seis componentes), solo como contexto de cuánta varianza queda fuera
+var_todas = PCA().fit(X_train).explained_variance_ratio_
+
+print(f"a) Varianza CP1:          {resp_a:.3f}")
+print(f"b) Varianza acumulada:    {resp_b:.3f}")
+print(f"c) Carga {VARIABLES[J_CARGA]} en CP1:  {resp_c:+.3f}")
+print(f"d) CP2 de {CLIENTE_PUNTAJE}:         {resp_d:.3f}  (manual: {manual_d:.3f})")
+```
+
+```{python}
+#| label: tbl-cargas
+#| tbl-cap: "Cargas de cada variable en los dos componentes (components_) y varianza explicada."
+cargas = pd.DataFrame(pca.components_.T, index=VARIABLES, columns=["CP1", "CP2"])
+fila_var = pd.DataFrame([pca.explained_variance_ratio_], index=["Varianza explicada"], columns=["CP1", "CP2"])
+tabla(pd.concat([cargas, fila_var]).rename_axis("Variable"), index=True)
+```
+
+```{python}
+#| label: pca-texto
+texto(f"**a.** El primer componente explica una proporción de **{num(resp_a)}** de la varianza "
+      f"({pct(resp_a)}).  \n"
+      f"**b.** Los dos componentes juntos explican **{num(resp_b)}** ({pct(resp_b)}).  \n"
+      f"**c.** La carga de `{VARIABLES[J_CARGA]}` en el primer componente, tal como la da "
+      f"`components_[0, {J_CARGA}]`, es **{num(resp_c, signo=True)}** "
+      f"({'positiva' if resp_c > 0 else 'negativa'}).  \n"
+      f"**d.** El puntaje en el segundo componente del cliente de prueba {CLIENTE_PUNTAJE} es "
+      f"**{num(resp_d)}**. El mismo valor se obtiene a mano restando a sus datos estandarizados la media que "
+      f"guarda el PCA y multiplicando por las cargas del CP2 ({num(manual_d)}).")
+```
+
+## Interpretación de los componentes
+
+```{python}
+#| label: interpretacion-pca
+def lados(w, umbral=0.25):
+    """Variables con carga claramente positiva y claramente negativa en un componente."""
+    pos = [f"`{v}`" for v, c in zip(VARIABLES, w) if c > umbral]
+    neg = [f"`{v}`" for v, c in zip(VARIABLES, w) if c < -umbral]
+    return pos, neg
+
+pos1, neg1 = lados(pca.components_[0])
+pos2, neg2 = lados(pca.components_[1])
+r = train[VARIABLES].corr()
+texto(f"El **CP1** contrapone {unir(pos1)} (cargas positivas) a {unir(neg1)} (cargas negativas). Un puntaje alto "
+      f"en CP1 describe a un cliente mayor y antiguo, que compra poco en línea, gana y gasta menos y visita menos "
+      f"la tienda; un puntaje bajo, al cliente joven, digital y de mayor gasto. Este eje recoge las correlaciones "
+      f"más fuertes del entrenamiento: `edad`–`antiguedad` ({num(r.loc['edad', 'antiguedad'], 2)}), "
+      f"`edad`–`pct_online` ({num(r.loc['edad', 'pct_online'], 2)}) y `antiguedad`–`pct_online` "
+      f"({num(r.loc['antiguedad', 'pct_online'], 2)}).\n\n"
+      f"El **CP2** tiene cargas positivas en {unir(pos2)} y negativa solo en {unir(neg2)}. Descontado el eje del "
+      f"CP1, separa a los clientes de mucha actividad en la tienda física (más visitas y gasto, y más "
+      f"antigüedad) de los que compran sobre todo en línea.\n\n"
+      f"El signo de las cargas es arbitrario: multiplicar un componente por $-1$ describe la misma dirección. Por "
+      f"eso el enunciado exige el signo «tal como lo da `components_`»; scikit-learn lo fija con una regla "
+      f"determinista (`svd_flip`) y, con ella, la carga de `antiguedad` sale "
+      f"{'positiva' if resp_c > 0 else 'negativa'}. Un signo cambiado en la respuesta c es un error aunque el "
+      f"valor absoluto coincida.\n\n"
+      f"Los dos componentes retienen el {pct(resp_b)} de la varianza; el tercero aportaría solo "
+      f"{pct(var_todas[2])}, de modo que reducir de seis a dos dimensiones pierde poca información y permite "
+      f"dibujar a los clientes en un plano.")
+```
+
+```{python}
+#| label: fig-biplot
+#| fig-cap: "Clientes de entrenamiento en el plano CP1–CP2 (color según si respondieron) y cargas de cada variable (flechas, ampliadas tres veces para que se vean)."
+fig, ax = plt.subplots(figsize=(6, 4.4))
+for y, col, lab in [(0, "#9E9E9E", "No respondió"), (1, COLORES[0], "Respondió")]:
+    m = train[COL_Y].to_numpy() == y
+    ax.scatter(Z_train[m, 0], Z_train[m, 1], s=16, color=col, label=lab, alpha=0.85)
+esc = 3.0
+for v, (w1, w2) in zip(VARIABLES, pca.components_.T):
+    ax.annotate("", xy=(esc * w1, esc * w2), xytext=(0, 0),
+                arrowprops=dict(arrowstyle="->", color=COLORES[1], lw=1.2))
+    ax.text(esc * w1 * 1.15, esc * w2 * 1.15, v, color=COLORES[1], fontsize=8, ha="center",
+            bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85))
+ax.set_xlabel(f"CP1 ({pct(pca.explained_variance_ratio_[0])} de la varianza)")
+ax.set_ylabel(f"CP2 ({pct(pca.explained_variance_ratio_[1])} de la varianza)")
+ejes_formato(ax)
+ax.legend(fontsize=8, loc="lower right")
+plt.show()
+```
+
+```{python}
+#| label: biplot-texto
+cp1_resp = Z_train[train[COL_Y] == 1, 0].mean()
+cp1_no = Z_train[train[COL_Y] == 0, 0].mean()
+texto(f"La figura anticipa la pregunta 4: los clientes que respondieron se concentran a la izquierda (CP1 medio "
+      f"de {num(cp1_resp, 2)}, frente a {num(cp1_no, 2)} de los que no respondieron). El CP1 por sí solo ya "
+      f"separa bastante bien a las dos clases, mientras que en el CP2 las dos nubes se mezclan.")
+```
+
+# Paso 3: K-means con centroides dados (preguntas e–g)
+
+Los centroides iniciales son los puntajes de entrenamiento de C219, C890 y C510, en ese orden; así, el grupo 0 es
+el que arrancó en C219, el 1 el de C890 y el 2 el de C510. Con `n_init=1` y centroides fijos, el resultado es
+determinista. K-means alterna dos pasos hasta converger: asigna cada cliente al centroide más cercano y mueve cada
+centroide a la media de sus clientes. Minimiza la suma de cuadrados dentro de los grupos,
+
+$$\text{WCSS} = \sum_{k=1}^{3} \sum_{i \in G_k} \lVert \mathbf{z}_i - \boldsymbol{\mu}_k \rVert^2 .$$
+
+```{python}
+#| label: kmeans
+centros = np.vstack([Z_train[fila_de(train, c)] for c in CENTROS_INI])
+km = KMeans(n_clusters=3, init=centros, n_init=1).fit(Z_train)
+train["grupo"] = km.labels_
+
+i_g = fila_de(train, CLIENTE_GRUPO)
+g = int(train.loc[i_g, "grupo"])
+mismo = train[train["grupo"] == g]
+
+resp_e = len(mismo)
+resp_f = km.inertia_
+resp_g = mismo[COL_Y].mean()
+
+# Comprobación manual del WCSS con la fórmula anterior
+wcss_manual = sum(((Z_train[km.labels_ == k] - km.cluster_centers_[k]) ** 2).sum() for k in range(3))
+assert np.isclose(wcss_manual, resp_f)
+
+print(f"e) Clientes en el grupo de {CLIENTE_GRUPO} (grupo {g}): {resp_e}")
+print(f"f) WCSS (inertia_):               {resp_f:.2f}  (manual: {wcss_manual:.2f})")
+print(f"g) Proporción responde=1:         {resp_g:.3f}")
+```
+
+```{python}
+#| label: kmeans-texto
+texto(f"**e.** {CLIENTE_GRUPO} quedó en el grupo {g}, que reúne **{resp_e}** clientes de entrenamiento, contándolo "
+      f"a él.  \n"
+      f"**f.** La WCSS del modelo es **{num(resp_f, 2)}**; la suma calculada a mano con la fórmula da lo mismo.  \n"
+      f"**g.** En ese grupo respondió a la campaña una proporción de **{num(resp_g)}** de los clientes "
+      f"({int(mismo[COL_Y].sum())} de {resp_e}).")
+```
+
+```{python}
+#| label: tbl-perfiles
+#| tbl-cap: "Perfil de los tres grupos de K-means (promedios en unidades originales, entrenamiento)."
+p = train.groupby("grupo")[VARIABLES + [COL_Y]].mean()
+perfil = p.rename(columns={COL_Y: "Tasa resp."})
+perfil.insert(0, "n", train["grupo"].value_counts().sort_index())
+perfil.index = [f"Grupo {k}" for k in perfil.index]
+perfil.index.name = "Grupo"
+tabla(perfil, 1, index=True)
+```
+
+```{python}
+#| label: interpretacion-perfiles
+otros = [k for k in range(3) if k != g]
+texto(f"Los grupos tienen una lectura comercial clara, coherente con los ejes del PCA:\n\n"
+      f"- **Grupo {g}** (el de {CLIENTE_GRUPO}): clientes jóvenes ({num(p.loc[g, 'edad'], 1)} años en promedio), "
+      f"recientes ({num(p.loc[g, 'antiguedad'], 1)} años de antigüedad), digitales "
+      f"({pct(p.loc[g, 'pct_online'] / 100)} de compras en línea) y con el mayor ingreso y gasto. Respondió a la "
+      f"campaña el {pct(p.loc[g, COL_Y])}.\n"
+      + "".join(
+          f"- **Grupo {k}**: edad media de {num(p.loc[k, 'edad'], 1)} años, antigüedad de "
+          f"{num(p.loc[k, 'antiguedad'], 1)} años, gasto de {num(p.loc[k, 'gasto'], 0)} y "
+          f"{num(p.loc[k, 'visitas'], 1)} visitas al mes; respondió el {pct(p.loc[k, COL_Y])}.\n" for k in otros)
+      + f"\nEl grupo {g} ocupa el lado izquierdo del CP1 (centroide en CP1 = {num(km.cluster_centers_[g, 0], 2)}), "
+      f"que es justamente donde se concentran los clientes que responden. Los otros dos grupos comparten el lado "
+      f"derecho y se distinguen por el CP2: uno de baja actividad comercial (menos ingreso, gasto y visitas) y "
+      f"otro de clientes mayores y muy antiguos que siguen visitando y gastando. Para la siguiente campaña, el "
+      f"grupo {g} es el objetivo natural; en los otros dos, la tasa de respuesta no llega a un tercio.")
+```
+
+```{python}
+#| label: fig-kmeans
+#| fig-cap: "Puntajes de entrenamiento coloreados por grupo de K-means; las X son los centroides finales y los rombos, los iniciales."
+fig, ax = plt.subplots(figsize=(6, 4))
+for k in range(3):
+    m = km.labels_ == k
+    ax.scatter(Z_train[m, 0], Z_train[m, 1], s=18, color=COLORES[k], label=f"Grupo {k}")
+ax.scatter(*km.cluster_centers_.T, marker="X", s=120, color="black", label="Centroides finales")
+ax.scatter(*centros.T, marker="D", s=40, facecolors="none", edgecolors="black", label="Centroides iniciales")
+ax.annotate(CLIENTE_GRUPO, Z_train[i_g], xytext=(5, 5), textcoords="offset points")
+ax.set_xlabel("CP1"); ax.set_ylabel("CP2")
+ejes_formato(ax)
+ax.legend(fontsize=8)
+plt.show()
+```
+
+# Paso 4: clasificación con los dos puntajes (preguntas h–k)
+
+Ambos modelos se entrenan con los dos puntajes de entrenamiento y se evalúan con los de prueba. La clase positiva
+es `responde = 1`. A partir de la matriz de confusión (VP: verdaderos positivos, FP: falsos positivos, FN: falsos
+negativos), las métricas pedidas son
+
+$$\text{Recall} = \frac{VP}{VP + FN}, \qquad \text{Precisión} = \frac{VP}{VP + FP}, \qquad
+F_1 = \frac{2 \cdot \text{Precisión} \cdot \text{Recall}}{\text{Precisión} + \text{Recall}}.$$
+
+El recall responde a «de los clientes que sí respondieron, ¿a cuántos detectó el modelo?», y la precisión, a «de
+los clientes que el modelo señaló, ¿cuántos respondieron de verdad?». KNN clasifica a cada cliente de prueba por
+mayoría entre sus 5 vecinos de entrenamiento más cercanos en el plano CP1–CP2. La regresión logística estima
+$P(y = 1) = 1/(1 + e^{-(\beta_0 + \beta_1 \text{CP1} + \beta_2 \text{CP2})})$, y `predict` asigna la clase 1
+cuando esa probabilidad supera 0,5.
+
+```{python}
+#| label: clasificacion
+y_train, y_test = train[COL_Y].to_numpy(), test[COL_Y].to_numpy()
+
+knn = KNeighborsClassifier(n_neighbors=K_VECINOS).fit(Z_train, y_train)
+logit = LogisticRegression().fit(Z_train, y_train)
+pred_knn = knn.predict(Z_test)
+pred_log = logit.predict(Z_test)
+
+resp_h = recall_score(y_test, pred_knn, pos_label=1)
+resp_i = precision_score(y_test, pred_knn, pos_label=1)
+resp_j = recall_score(y_test, pred_log, pos_label=1)
+resp_k = f1_score(y_test, pred_log, pos_label=1)
+
+cm_knn = confusion_matrix(y_test, pred_knn, labels=[0, 1])
+cm_log = confusion_matrix(y_test, pred_log, labels=[0, 1])
+(tn, fp), (fn, tp) = cm_knn
+assert np.isclose(tp / (tp + fn), resp_h) and np.isclose(tp / (tp + fp), resp_i)   # comprobación manual
+
+print("Matriz de confusión KNN (filas = real 0/1, columnas = predicho 0/1):\n", cm_knn)
+print("Matriz de confusión logística:\n", cm_log)
+print(f"h) Recall KNN:          {resp_h:.3f}")
+print(f"i) Precisión KNN:       {resp_i:.3f}")
+print(f"j) Recall logística:    {resp_j:.3f}")
+print(f"k) F1 logística:        {resp_k:.3f}")
+```
+
+```{python}
+#| label: clasificacion-texto
+texto(f"**h.** Recall de KNN en la prueba: **{num(resp_h)}** (detecta {tp} de los {tp + fn} clientes que "
+      f"respondieron).  \n"
+      f"**i.** Precisión de KNN en la prueba: **{num(resp_i)}** (de los {tp + fp} clientes que señala, {tp} "
+      f"respondieron).  \n"
+      f"**j.** Recall de la logística en la prueba: **{num(resp_j)}**.  \n"
+      f"**k.** F1 de la logística en la prueba: **{num(resp_k)}**.")
+```
+
+```{python}
+#| label: tbl-metricas
+#| tbl-cap: "Desempeño de los dos clasificadores en la prueba (clase positiva: responde = 1)."
+base = max(y_test.mean(), 1 - y_test.mean())        # exactitud de predecir siempre la clase mayoritaria
+metricas = pd.DataFrame({
+    "Modelo": [f"KNN (k = {K_VECINOS})", "Logística"],
+    "VP": [cm_knn[1, 1], cm_log[1, 1]], "FP": [cm_knn[0, 1], cm_log[0, 1]],
+    "FN": [cm_knn[1, 0], cm_log[1, 0]], "VN": [cm_knn[0, 0], cm_log[0, 0]],
+    "Exactitud": [accuracy_score(y_test, pred_knn), accuracy_score(y_test, pred_log)],
+    "Precisión": [precision_score(y_test, pred_knn), precision_score(y_test, pred_log)],
+    "Recall": [resp_h, resp_j],
+    "F1": [f1_score(y_test, pred_knn), resp_k],
+})
+tabla(metricas)
+```
+
+```{python}
+#| label: comparacion
+distintos = test.loc[pred_knn != pred_log, COL_ID].tolist()
+err_knn = test.loc[pred_knn != y_test, COL_ID].tolist()
+err_log = test.loc[pred_log != y_test, COL_ID].tolist()
+print("Clientes con predicción distinta:", distintos)
+print("Errores KNN:", err_knn, "| errores logística:", err_log)
+print("Coeficientes logística:", logit.coef_.round(3), "intercepto:", logit.intercept_.round(3))
+```
+
+```{python}
+#| label: interpretacion-clasificacion
+b1, b2 = logit.coef_[0]
+comunes = sorted(set(err_knn) & set(err_log))
+iguales = np.array_equal(cm_knn, cm_log)
+texto((f"Los dos modelos obtienen **la misma matriz de confusión**, y por eso coinciden todas sus métricas: "
+       f"recall, precisión y F1 valen {num(resp_h)}, y la exactitud, {num(metricas['Exactitud'][0])}. "
+       if iguales else "Las matrices de confusión de los dos modelos difieren (tabla anterior). ")
+      + (f"Esto no significa que predigan lo mismo. Discrepan en {len(distintos)} clientes "
+         f"({unir(distintos)}): cada modelo acierta en uno de ellos y falla en el otro, y los errores se "
+         f"compensan. " if iguales and distintos else "")
+      + (f"Los dos fallan en {unir(comunes)}, clientes que quedan en la zona donde se mezclan las clases.\n\n"
+         if comunes else "\n\n")
+      + f"Ambos superan con holgura la regla trivial de predecir siempre la clase mayoritaria («no responde»), "
+      f"que acertaría el {pct(base)} de la prueba pero tendría recall 0. Los coeficientes de la logística "
+      f"muestran qué eje decide: $\\beta_1 = {num_m(b1)}$ para el CP1 frente a $\\beta_2 = {num_m(b2)}$ para el "
+      f"CP2. La probabilidad de responder cae al aumentar el CP1, es decir, en clientes mayores, antiguos y poco "
+      f"digitales, lo que coincide con el perfil del grupo {g} del K-means. Por eso la frontera de la logística "
+      f"es una recta casi vertical, mientras que la de KNN es irregular y se adapta a la forma local de las "
+      f"nubes (figura siguiente).\n\n"
+      f"Con solo {len(test)} clientes de prueba, cambiar una sola predicción mueve el recall en "
+      f"{num(1 / (tp + fn))}, de modo que el resultado no permite afirmar que un modelo sea mejor que el otro. "
+      f"Ante un empate, la logística es preferible por ser más simple e interpretable: dos coeficientes "
+      f"explican la decisión, mientras que KNN necesita guardar todo el entrenamiento para predecir.")
+```
+
+```{python}
+#| label: fig-fronteras
+#| fig-cap: "Fronteras de decisión de cada modelo en el plano CP1–CP2 (zona azul: predice «responde»). Círculos: entrenamiento; triángulos: prueba (azul = respondió, gris = no). Los clientes de prueba mal clasificados llevan un borde rojo."
+todos = np.vstack([Z_train, Z_test])
+xx, yy = np.meshgrid(np.linspace(todos[:, 0].min() - 0.5, todos[:, 0].max() + 0.5, 300),
+                     np.linspace(todos[:, 1].min() - 0.5, todos[:, 1].max() + 0.5, 300))
+rejilla = np.c_[xx.ravel(), yy.ravel()]
+fondo = ListedColormap(["#F2F2F2", "#C9D6E8"])
+
+fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.4), sharey=True)
+for ax, modelo, pred, nombre in [(axes[0], knn, pred_knn, f"KNN (k = {K_VECINOS})"),
+                                 (axes[1], logit, pred_log, "Regresión logística")]:
+    ax.contourf(xx, yy, modelo.predict(rejilla).reshape(xx.shape), levels=[-0.5, 0.5, 1.5], cmap=fondo)
+    for y, col in [(0, "#9E9E9E"), (1, COLORES[0])]:
+        m = y_train == y
+        ax.scatter(Z_train[m, 0], Z_train[m, 1], s=10, color=col, alpha=0.6)
+        m = y_test == y
+        ax.scatter(Z_test[m, 0], Z_test[m, 1], s=34, marker="^", color=col, edgecolors="black", lw=0.5)
+        mal = m & (pred != y_test)
+        ax.scatter(Z_test[mal, 0], Z_test[mal, 1], s=90, marker="^", facecolors="none",
+                   edgecolors=COLORES[1], lw=1.4)
+    ax.set_title(nombre, fontsize=10)
+    ax.set_xlabel("CP1")
+    ax.grid(False)
+    ejes_formato(ax)
+axes[0].set_ylabel("CP2")
+plt.tight_layout()
+plt.show()
+```
+
+# Resumen de respuestas {.unnumbered}
+
+La tabla reúne las respuestas con la coma decimal del documento. En la plataforma se escriben con punto decimal y
+**con el signo tal como aparece**.
+
+```{python}
+#| label: tbl-resumen
+#| tbl-cap: "Respuestas del parcial."
+tabla(pd.DataFrame([
+    ("a. Varianza explicada por el CP1", num(resp_a)),
+    ("b. Varianza acumulada de los dos componentes", num(resp_b)),
+    (f"c. Carga de {VARIABLES[J_CARGA]} en el CP1", num(resp_c, signo=True)),
+    (f"d. Puntaje en el CP2 de {CLIENTE_PUNTAJE}", num(resp_d)),
+    (f"e. Clientes en el grupo de {CLIENTE_GRUPO}", str(resp_e)),
+    ("f. WCSS del K-means", num(resp_f, 2)),
+    (f"g. Proporción que respondió en el grupo de {CLIENTE_GRUPO}", num(resp_g)),
+    ("h. Recall de KNN", num(resp_h)),
+    ("i. Precisión de KNN", num(resp_i)),
+    ("j. Recall de la logística", num(resp_j)),
+    ("k. F1 de la logística", num(resp_k)),
+], columns=["Pregunta", "Respuesta"]))
+```
+
+# Conclusiones {.unnumbered}
+
+```{python}
+#| label: conclusiones
+versiones = f"scikit-learn {sklearn.__version__}, pandas {pd.__version__} y NumPy {np.__version__}"
+texto(f"1. **Reducción de dimensión.** Dos componentes resumen el {pct(resp_b)} de la información de seis "
+      f"variables. El CP1 es un eje de edad y digitalización (mayores y antiguos frente a jóvenes, digitales y de "
+      f"mayor gasto) y el CP2, un eje de actividad en la tienda física frente a compra en línea.\n"
+      f"2. **Segmentación.** El K-means sobre esos dos puntajes encuentra un segmento joven y digital de "
+      f"{resp_e} clientes ({CLIENTE_GRUPO} incluido) en el que respondió el {pct(resp_g)} a la campaña, frente a "
+      f"menos de un tercio en los otros dos. Es el segmento al que conviene dirigir la próxima oferta.\n"
+      f"3. **Clasificación.** KNN y regresión logística obtienen en la prueba un recall de {num(resp_h)} y "
+      f"{num(resp_j)}, respectivamente, aunque discrepan en {len(distintos)} clientes. Con {len(test)} clientes "
+      f"de prueba la diferencia no es concluyente; la logística se prefiere por su simplicidad y porque sus "
+      f"coeficientes confirman que el CP1 es el que decide.\n"
+      f"4. **Método.** El escalador, el PCA, el K-means y los clasificadores se ajustaron solo con el "
+      f"entrenamiento y la prueba solo se transformó, de modo que las métricas no tienen fuga de datos. Las "
+      f"respuestas d, f, h e i se comprobaron a mano con sus fórmulas.\n"
+      f"5. **Limitaciones.** La prueba es pequeña y no estratificada ({pct(test[COL_Y].mean())} de positivos "
+      f"frente a {pct(train[COL_Y].mean())} en el entrenamiento), y el archivo contiene registros poco "
+      f"plausibles (una edad de 13 años y un gasto negativo) que se conservaron para respetar el enunciado.\n\n"
+      f"Resultados obtenidos con {versiones}.")
+```

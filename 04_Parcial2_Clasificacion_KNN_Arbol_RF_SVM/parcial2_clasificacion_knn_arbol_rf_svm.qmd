@@ -1,0 +1,1755 @@
+---
+title: "Parcial de laboratorio · Machine Learning"
+subtitle: "KNN, árbol de decisión, bosque aleatorio y máquina de soporte vectorial · Código ML-IXQKH"
+author: "German Eduardo De Armas Castaño (T00068765)"
+date: today
+lang: es
+jupyter: python3
+format:
+  pdf:
+    pdf-engine: xelatex
+    mainfont: "TeX Gyre Termes"      # Equivalente libre de Times New Roman (viene con TeX Live / TinyTeX)
+    monofont: "TeX Gyre Cursor"      # Equivalente libre de Courier New (fuente del código)
+    fontsize: 12pt
+    linestretch: 1.2
+    geometry:
+      - margin=2.5cm
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \usepackage{needspace}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\},fontsize=\footnotesize}
+    number-sections: true
+    fig-align: center
+    fig-pos: "!htb"
+execute:
+  warning: false
+  echo: true                         # Requisito de validez: todo el código visible
+---
+
+# Preparación  {.unnumbered}
+
+Este parcial analiza 568 reclamos de pólizas de vehículos entregados por una aseguradora de Cartagena. Cada
+reclamo tiene tres variables explicativas: `monto` (millones de pesos reclamados), `dias_poliza` (días entre la
+compra de la póliza y el reclamo) y `reclamos_previos` (reclamos anteriores del mismo asegurado). La variable
+`fraude` vale 1 cuando el reclamo resultó fraudulento.
+
+El enunciado compara tres modelos contra un clasificador perezoso: k vecinos más cercanos (KNN, por sus siglas en
+inglés), un árbol de decisión y un bosque aleatorio. Ninguno de los tres busca de forma explícita la frontera de
+margen máximo entre las clases. Por eso se agrega una máquina de soporte vectorial (SVM). Se ajusta con el mismo
+recorrido del laboratorio de SVM: partir y escalar, comparar una frontera recta con un *kernel*, elegir $C$ y
+revisar los vectores de soporte. Desde la pregunta 5, la SVM compite con los demás modelos en las mismas
+condiciones.
+
+La pregunta que guía el análisis es la siguiente: ¿qué competidor detecta mejor los fraudes al menor costo para la
+aseguradora?
+
+Todas las respuestas siguen las reglas del enunciado. La base se ordena por `id_reclamo` y el primer 70 % de las
+filas, redondeando hacia abajo, forma el entrenamiento, sin usar `train_test_split`. Las variables se usan en el
+orden `monto`, `dias_poliza`, `reclamos_previos`, con `fraude = 1` como clase positiva. Una probabilidad se
+convierte en clase 1 solo cuando supera el umbral ($P > u$), que es 0.5 salvo que la pregunta indique otro. La
+función `clasificar` aplica esa regla con cualquier umbral, sin depender de cómo `predict()` resuelve los empates.
+El umbral propio asignado es $u = 0.3$, un falso negativo cuesta 3, un falso positivo cuesta 1 y el reclamo
+asignado es R9899.
+
+La prueba tiene pocos reclamos, así que una sola partición puede favorecer a un modelo por azar. Por eso, además
+de la prueba, los cinco competidores se evalúan con validación cruzada estratificada de 5 pliegues dentro del
+entrenamiento, con exactitud, F1, AUC y costo con los umbrales 0.5 y 0.3. La SVM, cuyo *kernel* y $C$ se
+eligen con datos de entrenamiento, se evalúa con validación cruzada anidada para no favorecerla. Las diferencias entre
+modelos se juzgan pliegue a pliegue, con una prueba t pareada corregida para validación cruzada. Cuando la prueba
+y la validación cruzada no coinciden, se le da más peso a la validación cruzada.
+
+```{python}
+#| label: parametros
+# ===================  PARÁMETROS DEL ENUNCIADO  ===================
+RUTA_CSV = "ML-IXQKH.csv"
+SEP, DECIMAL = ";", ","          # separador de campos y separador decimal del CSV
+COL_INDICE = 0                   # el CSV trae una primera columna sin nombre (índice)
+COL_ID = "id_reclamo"
+COL_OBJETIVO = "fraude"          # positivo = 1
+VARIABLES = ["monto", "dias_poliza", "reclamos_previos"]   # en este orden
+VAR_MEDIA = "monto"              # control de lectura de la pregunta 1
+
+PROP_TRAIN = 0.70                # primer 70 % (ordenado por id) = entrenamiento
+SEMILLA = 0                      # random_state del árbol y el bosque
+
+K_PRINCIPAL = 7                  # KNN del enunciado
+K_MEMORIZA = 1                   # KNN de la pregunta 2
+K_MAX_CURVA = 30                 # rango de la curva de sobreajuste
+PROFUNDIDAD_ARBOL = 2
+N_ARBOLES_BOSQUE = 100
+
+KERNELS_SVM = ["linear", "rbf"]  # recta contra kernel RBF
+C_SVM_BASE = 1                   # C de la comparación recta vs kernel
+C_CANDIDATOS = [0.0001, 0.001, 0.01, 0.1, 1, 10, 100]   # barrido de C de la SVM
+
+UMBRAL_DEFECTO = 0.5             # umbral salvo que la pregunta diga otro
+UMBRAL_PROPIO = 0.3              # umbral asignado
+UMBRALES_EXTRA = [0.2, 0.3, 0.5, 0.6]   # análisis de sensibilidad del bosque
+COSTO_FN, COSTO_FP = 3, 1        # costos asignados
+RECLAMO_CONSULTA = "R9899"       # reclamo asignado
+
+CV_FOLDS = 5                     # validación cruzada (verificación de robustez)
+ALFA = 0.05                      # nivel de la prueba t pareada entre modelos
+DECIMALES = 3
+# ==================================================================
+```
+
+```{python}
+#| label: librerias
+import warnings, logging
+warnings.filterwarnings("ignore")
+logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from IPython.display import Markdown, display
+
+from sklearn.base import clone
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score, make_scorer,
+                             precision_score, recall_score, roc_auc_score, roc_curve)
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_score, cross_validate
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeClassifier, export_text, plot_tree
+
+# Estilo académico de las gráficas: tipografía serif (Times) y rejilla tenue
+mpl.rcParams.update({
+    "font.family": "serif",
+    "font.serif": ["Times New Roman", "Times", "Liberation Serif", "DejaVu Serif"],
+    "mathtext.fontset": "stix",
+    "font.size": 10, "axes.titlesize": 11, "axes.labelsize": 10,
+    "axes.spines.top": False, "axes.spines.right": False,
+    "axes.grid": True, "grid.alpha": 0.25, "grid.linestyle": "--",
+    "legend.frameon": False, "figure.dpi": 150, "savefig.bbox": "tight",
+})
+C_AZUL, C_ROJO, C_VERDE, C_GRIS, C_MORADO = "#1F3A5F", "#B03A2E", "#2E7D32", "#6C757D", "#6A3D9A"
+```
+
+```{python}
+#| label: auxiliares
+def texto(md):
+    """Muestra texto Markdown generado por código (respuestas con sus números)."""
+    display(Markdown(md))
+
+def tabla(df, decimales=None, index=False):
+    """DataFrame -> tabla Markdown con columnas centradas (se conserva el índice si index=True)."""
+    decimales = DECIMALES if decimales is None else decimales
+    d = df.reset_index() if index else df.copy()
+    if index:
+        d.columns = [df.index.name or ""] + list(df.columns)
+    for c in d.columns:
+        if pd.api.types.is_float_dtype(d[c]):
+            d[c] = d[c].map(lambda v: f"{v:.{decimales}f}")
+    cab = "| " + " | ".join(str(c) for c in d.columns) + " |"
+    anchos = [max(6, min(60, 3 + max(len(str(c)), *(len(str(v)) for v in d[c])))) for c in d.columns]
+    sep = "|" + "|".join(":" + "-" * w + ":" for w in anchos) + "|"
+    fil = ["| " + " | ".join(str(v) for v in r) + " |" for r in d.values]
+    reserva = f"\\needspace{{{len(d) + 7}\\baselineskip}}"     # evita partir la tabla entre páginas (PDF)
+    return Markdown("\n".join([reserva, "", cab, sep] + fil))
+
+def proba1(modelo, X):
+    """Probabilidad estimada de la clase 1 (fraude)."""
+    return modelo.predict_proba(X)[:, list(modelo.classes_).index(1)]
+
+def clasificar(modelo, X, u=UMBRAL_DEFECTO):
+    """Regla del enunciado: clase 1 cuando la probabilidad SUPERA el umbral (P > u)."""
+    return (proba1(modelo, X) > u).astype(int)
+
+def metricas(y_true, y_pred):
+    return {"Exactitud": accuracy_score(y_true, y_pred),
+            "Precisión": precision_score(y_true, y_pred, pos_label=1, zero_division=0),
+            "Recall":    recall_score(y_true, y_pred, pos_label=1, zero_division=0),
+            "F1":        f1_score(y_true, y_pred, pos_label=1, zero_division=0)}
+
+def matriz_tabla(y_true, y_pred):
+    """Matriz de confusión (filas = real, columnas = predicho) con casillas rotuladas y totales."""
+    (vn, fp), (fn, vp) = confusion_matrix(y_true, y_pred, labels=[0, 1])
+    return pd.DataFrame([[f"VN = {vn}", f"FP = {fp}", vn + fp],
+                         [f"FN = {fn}", f"VP = {vp}", fn + vp],
+                         [vn + fn, fp + vp, vn + fp + fn + vp]],
+                        index=["Real: sin fraude (0)", "Real: fraude (1)", "Total"],
+                        columns=["Pred.: sin fraude (0)", "Pred.: fraude (1)", "Total"])
+
+def costo(y_true, y_pred):
+    """Devuelve (FP, FN, costo total = COSTO_FN·FN + COSTO_FP·FP)."""
+    _, fp, fn, _ = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    return int(fp), int(fn), int(COSTO_FN * fn + COSTO_FP * fp)
+
+def nombre(n):
+    """Nombre corto de un competidor para usarlo dentro de una frase."""
+    for clave, corto in [("Perezoso", "el perezoso"), ("KNN", f"el KNN (k={K_PRINCIPAL})"),
+                         ("Árbol", "el árbol"), ("Bosque", "el bosque"), ("SVM", "la SVM")]:
+        if n.startswith(clave):
+            return corto
+    return n
+
+def mayus(t):
+    """Primera letra en mayúscula sin tocar el resto (respeta siglas como SVM y KNN)."""
+    return t[:1].upper() + t[1:]
+
+def contraer(prep, n):
+    """'a' o 'de' + nombre corto, con contracción: 'al KNN', 'del bosque', 'a la SVM'."""
+    t = nombre(n)
+    return (("al " if prep == "a" else "del ") + t[3:]) if t.startswith("el ") else f"{prep} {t}"
+
+def empatado(n):
+    """Concordancia de género para 'prácticamente empatado' según el nombre del competidor."""
+    return "empatada" if nombre(n).startswith("la ") else "empatado"
+
+def unir(items):
+    """Une una lista en español: 'a', 'a y b', 'a, b y c'."""
+    items = list(items)
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " y " + items[-1]
+```
+
+## Carga e inspección del archivo {.unnumbered}
+
+Antes de leer el archivo se inspeccionaron sus primeras líneas. El archivo usa punto y coma como separador, coma
+como decimal y una primera columna sin nombre que solo numera las filas.
+
+```{python}
+#| label: cargar-datos
+# Inspección previa: el archivo usa ';' como separador, ',' como decimal y trae una columna índice sin nombre
+with open(RUTA_CSV, encoding="utf-8") as f:
+    primeras = [next(f).rstrip() for _ in range(3)]
+print("\n".join(primeras))
+
+df = pd.read_csv(RUTA_CSV, sep=SEP, decimal=DECIMAL, index_col=COL_INDICE)
+faltan = [c for c in [COL_ID, COL_OBJETIVO] + VARIABLES if c not in df.columns]
+assert not faltan, f"Columnas ausentes en el CSV: {faltan}."
+assert set(df[COL_OBJETIVO].unique()) <= {0, 1}, "La variable objetivo debe ser binaria (0/1)."
+n_faltantes = int(df[[COL_ID, COL_OBJETIVO] + VARIABLES].isna().sum().sum())
+print(df.dtypes)
+```
+
+Con esos parámetros quedaron `{python} len(df)` reclamos y `{python} n_faltantes` valores faltantes. La revisión
+de `dtypes` era el control clave: `monto` aparece como `float64`, lo que confirma que el decimal se leyó bien. Con
+los valores por defecto de `read_csv`, todo habría quedado en una sola columna de texto o los montos se habrían
+partido en la coma. Además, sin declarar la primera columna como índice, se habría colado una columna
+`Unnamed: 0` como si fuera una variable más.
+
+```{python}
+#| label: tbl-descriptivos
+#| tbl-cap: "Estadísticos descriptivos de las variables del modelo (toda la base)."
+desc = df[VARIABLES + [COL_OBJETIVO]].describe().T
+desc.index.name = "Variable"
+desc = desc.rename(columns={"count": "n", "mean": "Media", "std": "Desv. est.", "min": "Mín.",
+                            "25%": "Q1", "50%": "Mediana", "75%": "Q3", "max": "Máx."})
+desc["n"] = desc["n"].astype(int)
+tabla(desc, decimales=2, index=True)
+```
+
+La tabla adelanta tres rasgos que se retoman más adelante. La media de `fraude` es la proporción de reclamos
+fraudulentos en toda la base (`{python} f"{100 * df[COL_OBJETIVO].mean():.1f} %"`), así que las clases están
+desbalanceadas. En `monto` la media supera a la mediana, señal de que unos pocos reclamos muy grandes estiran la
+distribución hacia la derecha. Por último, las escalas son muy distintas: `dias_poliza` llega casi a 1500,
+mientras `reclamos_previos` no pasa de 6. Esa diferencia no afecta al árbol ni al bosque, pero obliga a escalar
+las variables antes de usar el KNN y la SVM.
+
+## Partición en entrenamiento y prueba {.unnumbered}
+
+```{python}
+#| label: particion
+# Se ordena por id_reclamo y el primer 70 % (redondeando hacia abajo) es entrenamiento
+df = df.sort_values(COL_ID, kind="stable").reset_index(drop=True)
+n_train = int(np.floor(PROP_TRAIN * len(df)))
+idx_train, idx_test = np.arange(n_train), np.arange(n_train, len(df))
+
+X = df[VARIABLES].to_numpy()
+y = df[COL_OBJETIVO].to_numpy()
+X_train, y_train = X[idx_train], y[idx_train]
+X_test,  y_test  = X[idx_test],  y[idx_test]
+n_test = len(idx_test)
+```
+
+Al ordenar por identificador y cortar en el 70 %, cualquier repetición del procedimiento obtiene los mismos
+conjuntos. El entrenamiento sirve para que cada modelo aprenda. La prueba no se usa durante el ajuste y por eso
+estima el comportamiento con reclamos nuevos. La desventaja de este corte frente a uno estratificado es que no
+asegura la misma proporción de fraude en los dos conjuntos.
+
+# Reporte las filas de entrenamiento y de prueba, la tasa base de la prueba (proporción de la clase mayoritaria, tres decimales) y, como control de lectura, la media de monto en toda la base (tres decimales)
+
+```{python}
+#| label: p1
+p_fraude_train, p_fraude_test = y_train.mean(), y_test.mean()
+cls_may_test  = int(p_fraude_test >= 0.5)
+cls_may_train = int(p_fraude_train >= 0.5)
+tasa_base = max(p_fraude_test, 1 - p_fraude_test)
+tasa_base_train = max(p_fraude_train, 1 - p_fraude_train)
+media_monto = df[VAR_MEDIA].mean()
+etq = {0: "sin fraude (0)", 1: "fraude (1)"}
+```
+
+```{python}
+#| label: tbl-p1
+#| tbl-cap: "Resultados de la pregunta 1."
+tabla(pd.DataFrame([
+    ("Filas de entrenamiento", f"{n_train}"),
+    ("Filas de prueba", f"{n_test}"),
+    (f"Tasa base de la prueba (clase mayoritaria: {etq[cls_may_test]})", f"{tasa_base:.3f}"),
+    (f"Media de `{VAR_MEDIA}` en toda la base (millones de pesos)", f"{media_monto:.3f}"),
+], columns=["Concepto", "Resultado"]))
+```
+
+```{python}
+#| label: respuesta-p1
+texto(f"La partición deja {n_train} reclamos para entrenamiento y {n_test} para prueba. La tasa base de la "
+      f"prueba es {tasa_base:.3f}, porque la clase mayoritaria es {etq[cls_may_test]}. El perezoso, que siempre "
+      f"predice esa clase, acierta en esa proporción de los reclamos. Como control de lectura, la media de "
+      f"`{VAR_MEDIA}` en toda la base es {media_monto:.3f} millones de pesos.")
+```
+
+Este número es el punto de partida del análisis. Un clasificador que siempre responda *sin fraude* acierta el
+`{python} f"{100 * tasa_base:.1f} %"` de los reclamos de prueba sin detectar un solo fraude. Cualquier modelo útil
+tiene que superar esa cifra. Como la exactitud por sí sola puede engañar, más adelante también se comparan la
+precisión, el *recall*, el F1 y los costos. La media de `monto`, por su parte, confirma la lectura: con el decimal
+equivocado, esa columna habría quedado como texto o con valores diez veces mayores.
+
+```{python}
+#| label: fig-clases
+#| fig-cap: "Distribución de la variable objetivo en los conjuntos de entrenamiento y prueba."
+#| fig-width: 5.5
+#| fig-height: 3
+fig, ax = plt.subplots()
+etiquetas = ["Entrenamiento", "Prueba"]
+sin = [1 - p_fraude_train, 1 - p_fraude_test]
+con = [p_fraude_train, p_fraude_test]
+ax.bar(etiquetas, sin, color=C_AZUL, label="Sin fraude (0)", width=0.5)
+ax.bar(etiquetas, con, bottom=sin, color=C_ROJO, label="Fraude (1)", width=0.5)
+for i, (s, c) in enumerate(zip(sin, con)):
+    ax.text(i, s / 2, f"{100 * s:.1f} %", ha="center", va="center", color="white")
+    ax.text(i, s + c / 2, f"{100 * c:.1f} %", ha="center", va="center", color="white")
+ax.set_ylabel("Proporción de reclamos"); ax.set_ylim(0, 1)
+ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.1), ncol=2); ax.grid(False)
+plt.show()
+```
+
+```{python}
+#| label: consecuencia-particion
+mas_menos = "mayor" if p_fraude_test > p_fraude_train else "menor"
+texto(f"La figura confirma lo anticipado en la partición. La proporción de fraude es {100 * p_fraude_train:.1f} % "
+      f"en entrenamiento y {100 * p_fraude_test:.1f} % en prueba, una diferencia de "
+      f"{abs(p_fraude_train - p_fraude_test) * 100:.1f} puntos porcentuales. Esa diferencia no impide comparar "
+      f"los modelos. Sin embargo, explica por qué la tasa base de prueba ({tasa_base:.3f}) no coincide con la de "
+      f"entrenamiento ({tasa_base_train:.3f}). También indica que la prueba trae una proporción de fraude algo "
+      f"{mas_menos} que la que los modelos vieron al aprender.")
+```
+
+```{python}
+#| label: fig-distribuciones
+#| fig-cap: "Distribución de cada variable explicativa según la condición de fraude (toda la base)."
+#| fig-width: 6.8
+#| fig-height: 3
+fig, axs = plt.subplots(1, len(VARIABLES), figsize=(6.8, 3))
+for ax, v in zip(np.atleast_1d(axs), VARIABLES):
+    datos = [df.loc[df[COL_OBJETIVO] == c, v] for c in (0, 1)]
+    bp = ax.boxplot(datos, patch_artist=True, widths=0.55, medianprops=dict(color="black"))
+    for caja, col in zip(bp["boxes"], (C_AZUL, C_ROJO)):
+        caja.set_facecolor(col); caja.set_alpha(0.55)
+    ax.set_xticks([1, 2]); ax.set_xticklabels(["Sin fraude", "Fraude"])
+    ax.set_title(v)
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| label: interpretacion-descriptivo
+partes = []
+for v in VARIABLES:
+    m0 = df.loc[df[COL_OBJETIVO] == 0, v].median()
+    m1 = df.loc[df[COL_OBJETIVO] == 1, v].median()
+    verbo = "sube" if m1 > m0 else "baja"
+    partes.append(f"En `{v}`, la mediana {verbo} de {m0:.2f} a {m1:.2f}.")
+texto("Antes de ajustar modelos se revisó si las variables separan a los fraudes. Los diagramas de caja muestran "
+      "diferencias en las tres variables al pasar de los reclamos sin fraude a los fraudulentos. "
+      + " ".join(partes) + " Son comparaciones de una variable a la vez. "
+      "Sugieren que hay información útil, pero solo los modelos indican si las variables funcionan bien juntas.")
+```
+
+# Sobreajuste en KNN. Ajuste además un KNN escalado con k = 1 (mismo Pipeline, `n_neighbors=1`). Reporte la exactitud en entrenamiento y en prueba de su KNN (k = 7) y del de k = 1 (tres decimales). 
+
+El KNN no construye una fórmula sino que compara. Para clasificar un reclamo busca los $k$ reclamos de
+entrenamiento más parecidos según la distancia euclidiana y le asigna la clase que predomina entre ellos. Su
+probabilidad de fraude es la fracción de esos vecinos que son fraude.
+
+Como todo depende de distancias, primero se estandarizaron las variables con `StandardScaler`. Sin ese paso,
+`dias_poliza`, medida en cientos de días, dominaría la distancia y `reclamos_previos` casi no contaría. El
+escalador va dentro de un `Pipeline` para que la media y la desviación se calculen solo con el entrenamiento. Si
+se calcularan con toda la base, se filtraría información de la prueba y las métricas saldrían optimistas.
+
+```{python}
+#| label: knn
+def knn_pipe(k):
+    return Pipeline([("escalar", StandardScaler()),
+                     ("clf", KNeighborsClassifier(n_neighbors=k))])
+
+knn = knn_pipe(K_PRINCIPAL).fit(X_train, y_train)       # el del enunciado
+knn_1 = knn_pipe(K_MEMORIZA).fit(X_train, y_train)      # mismo Pipeline, n_neighbors=1
+
+acc = {}
+for k, m in [(K_PRINCIPAL, knn), (K_MEMORIZA, knn_1)]:
+    acc[k] = (accuracy_score(y_train, clasificar(m, X_train)),
+              accuracy_score(y_test,  clasificar(m, X_test)))
+```
+
+```{python}
+#| label: tbl-knn
+#| tbl-cap: "Exactitud del KNN en entrenamiento y prueba según el número de vecinos."
+tabla(pd.DataFrame([{"k": k, "Exactitud entrenamiento": a[0], "Exactitud prueba": a[1],
+                     "Brecha (entren. − prueba)": a[0] - a[1]} for k, a in acc.items()]))
+```
+
+```{python}
+#| label: respuesta-p2
+(a7_tr, a7_te), (a1_tr, a1_te) = acc[K_PRINCIPAL], acc[K_MEMORIZA]
+texto(f"Con $k={K_PRINCIPAL}$ el KNN obtiene una exactitud de {a7_tr:.3f} en entrenamiento y {a7_te:.3f} en "
+      f"prueba; con $k={K_MEMORIZA}$ obtiene {a1_tr:.3f} y {a1_te:.3f}. El modelo que memoriza es el de "
+      f"$k={K_MEMORIZA}$. Acierta el {100 * a1_tr:.1f} % del entrenamiento, pero cae "
+      f"{(a1_tr - a1_te) * 100:.1f} puntos porcentuales en prueba, frente a {(a7_tr - a7_te) * 100:.1f} con "
+      f"$k={K_PRINCIPAL}$. Con $k={K_MEMORIZA}$ cada reclamo de entrenamiento es su propio vecino más cercano, "
+      f"así que el modelo lo recuerda sin aprender un patrón útil para reclamos nuevos.")
+```
+
+Por eso se descarta $k=1$. Un ajuste perfecto al entrenamiento no es una virtud sino una alarma: con un $k$ tan
+pequeño la frontera sigue cada punto, ruido incluido. El extremo contrario tampoco sirve. Con un $k$ muy grande el
+modelo promedia tantos vecinos que predice casi siempre la clase mayoritaria y se acerca a la tasa base. La curva
+siguiente muestra ese recorrido.
+
+```{python}
+#| label: fig-knn-curva
+#| fig-cap: "Exactitud del KNN en entrenamiento y prueba en función de k."
+#| fig-width: 6
+#| fig-height: 3.2
+ks = list(range(1, min(K_MAX_CURVA, n_train) + 1))
+tr, te = [], []
+for k in ks:
+    m = knn_pipe(k).fit(X_train, y_train)
+    tr.append(accuracy_score(y_train, clasificar(m, X_train)))
+    te.append(accuracy_score(y_test,  clasificar(m, X_test)))
+fig, ax = plt.subplots()
+ax.plot(ks, tr, marker="o", ms=3, color=C_AZUL, label="Entrenamiento")
+ax.plot(ks, te, marker="s", ms=3, color=C_ROJO, label="Prueba")
+ax.axvline(K_PRINCIPAL, color=C_GRIS, ls=":", label=f"k = {K_PRINCIPAL}")
+ax.axhline(tasa_base, color=C_VERDE, ls="--", lw=1, label="Tasa base (perezoso)")
+ax.set_xlabel("Número de vecinos (k)"); ax.set_ylabel("Exactitud"); ax.legend()
+plt.show()
+```
+
+La brecha entre las dos curvas es máxima en $k=1$ y se cierra a medida que $k$ crece. La curva solo ilustra el
+sobreajuste y no sirve para escoger $k$. Elegir el valor con mejor exactitud de prueba convertiría la prueba en
+parte del ajuste, y su exactitud dejaría de ser una estimación independiente. El valor $k=7$ lo fija el
+enunciado; para escogerlo habría que usar validación cruzada dentro del entrenamiento.
+
+# Ajuste el árbol (variable y umbral) y el Gini de la raíz (cuatro decimales)
+
+El segundo modelo es el árbol de decisión. En lugar de comparar reclamos, los separa con preguntas del tipo
+*¿la variable es menor o igual que tal valor?* En cada nodo escoge la pregunta que más reduce la impureza de Gini,
+
+$$\text{Gini} = 1 - \sum_c p_c^2,$$
+
+donde $p_c$ es la proporción de cada clase en el nodo. El índice vale 0 cuando el nodo es puro y llega a 0.5
+cuando las dos clases están mezcladas por partes iguales.
+
+```{python}
+#| label: arbol
+arbol = DecisionTreeClassifier(max_depth=PROFUNDIDAD_ARBOL, random_state=SEMILLA).fit(X_train, y_train)
+print(export_text(arbol, feature_names=VARIABLES))
+```
+
+```{python}
+#| label: gini-raiz
+t = arbol.tree_
+var_raiz, umbral_raiz = VARIABLES[t.feature[0]], t.threshold[0]
+gini_raiz = t.impurity[0]
+n0, n1 = (y_train == 0).sum(), (y_train == 1).sum()
+gini_manual = 1 - (n0 / n_train) ** 2 - (n1 / n_train) ** 2      # verificación a mano
+print(f"Primera pregunta: {var_raiz} <= {umbral_raiz:.2f}")
+print(f"Gini de la raíz (sklearn): {gini_raiz:.4f}")
+print(f"Gini de la raíz (manual):  {gini_manual:.4f}")
+```
+
+```{python}
+#| label: respuesta-p3
+texto(f"La primera pregunta del árbol es `{var_raiz} <= {umbral_raiz:.2f}`, tal como la muestra `export_text`, y "
+      f"el Gini de la raíz es {gini_raiz:.4f}. El cálculo a mano lo confirma con los {n_train} reclamos de "
+      f"entrenamiento, que llegan todos a la raíz ({n0} sin fraude y {n1} con fraude): "
+      f"$1 - ({n0}/{n_train})^2 - ({n1}/{n_train})^2 = {gini_manual:.4f}$.")
+```
+
+Que la raíz pregunte por `{python} var_raiz` indica que esa variable es la que mejor separa por sí sola a los
+fraudes en el entrenamiento. Como la variable solo toma valores enteros, el corte `{python} f"{umbral_raiz:.1f}"`
+equivale a preguntar si el asegurado tiene `{python} int(umbral_raiz)` reclamos previos o menos.
+
+```{python}
+#| label: fig-arbol
+#| fig-cap: "Estructura del árbol de decisión ajustado (nodos coloreados según la clase predominante)."
+#| fig-width: 9
+#| fig-height: 5
+fig, ax = plt.subplots(figsize=(9, 5))
+plot_tree(arbol, feature_names=VARIABLES, class_names=["Sin fraude", "Fraude"],
+          filled=True, rounded=True, fontsize=7, ax=ax, impurity=True, precision=4)
+ax.grid(False)
+plt.show()
+```
+
+Limitar la profundidad a 2, como pide el enunciado, tiene dos caras. El árbol se lee de un vistazo y difícilmente
+sobreajusta. Sin embargo, con a lo sumo cuatro hojas no capta combinaciones finas entre variables, y todos los
+reclamos de una misma hoja reciben la misma probabilidad.
+
+# Ajuste el mismo bosque con `oob_score=True` y compare su `oob_score_` con la exactitud del bosque en la prueba (tres decimales).
+
+El bosque aleatorio busca conservar lo mejor del árbol sin su rigidez. Se entrenaron
+`{python} N_ARBOLES_BOSQUE` árboles, cada uno con una muestra *bootstrap* del entrenamiento. Cada muestra tiene el
+mismo tamaño y se toma con reemplazo, de modo que cerca del 37 % de los reclamos queda por fuera. Además, cada
+árbol escoge cada corte entre un subconjunto aleatorio de variables. Cada árbol por separado sobreajusta, pero
+como se equivocan de maneras distintas, al promediar sus probabilidades los errores se compensan. Los reclamos que
+quedan por fuera de cada muestra permiten calcular la estimación fuera de la bolsa (OOB, *out-of-bag*).
+
+```{python}
+#| label: bosque
+bosque = RandomForestClassifier(n_estimators=N_ARBOLES_BOSQUE, random_state=SEMILLA,
+                                oob_score=True).fit(X_train, y_train)
+oob = bosque.oob_score_
+acc_bosque_test = accuracy_score(y_test, clasificar(bosque, X_test))
+print(f"oob_score_:            {oob:.3f}")
+print(f"Exactitud en prueba:   {acc_bosque_test:.3f}")
+```
+
+```{python}
+#| label: respuesta-p4
+dif_oob = (oob - acc_bosque_test) * 100
+texto(f"El `oob_score_` del bosque es {oob:.3f} y su exactitud en la prueba es {acc_bosque_test:.3f}, una "
+      f"diferencia de {dif_oob:+.1f} puntos porcentuales. El OOB estima la exactitud con datos nuevos sin salir "
+      f"del entrenamiento. Cada reclamo se clasifica solo con los árboles que no lo usaron en su muestra "
+      f"*bootstrap*, como si fuera un pequeño conjunto de prueba interno.")
+```
+
+```{python}
+#| label: explicacion-oob
+dificultad = ("un poco más difícil, porque hay más fraudes que detectar" if p_fraude_test > p_fraude_train
+              else "un poco más fácil, porque hay menos fraudes que detectar")
+texto(f"Las dos cifras miden lo mismo, pero no tienen por qué coincidir. El OOB se calcula sobre los {n_train} "
+      f"reclamos de entrenamiento y la prueba sobre los {n_test} restantes. Además, en el OOB cada reclamo se "
+      f"juzga solo con una parte de los árboles. También pesa lo mostrado en la pregunta 1: la prueba tiene "
+      f"{100 * p_fraude_test:.1f} % de fraude frente a {100 * p_fraude_train:.1f} % del entrenamiento. Por eso es "
+      f"probable que la prueba sea {dificultad}. Activar `oob_score=True` no cambió el bosque, que con la misma "
+      f"semilla es idéntico. Solo agregó una estimación de generalización sin apartar datos, algo valioso con una "
+      f"base tan pequeña.")
+```
+
+# Extensión: máquina de soporte vectorial (SVM) {.unnumbered}
+
+El cuarto modelo sigue otra lógica. La SVM no compara vecinos ni hace preguntas: busca la frontera que separa a
+los fraudes de los no fraudes con el margen más ancho posible. Solo los reclamos que quedan sobre el borde del
+margen o dentro de él definen esa frontera. Son los vectores de soporte; los demás podrían borrarse sin moverla.
+El parámetro $C$ es el precio de cada reclamo que invade el margen. El *kernel* decide la geometría: con el
+lineal la frontera es un plano, y con el de función de base radial (RBF) puede curvarse.
+
+El ajuste resuelve el problema
+
+$$\min_{w,\,b,\,\xi}\ \tfrac{1}{2}\lVert w\rVert^2 + C\sum_i \xi_i \quad \text{sujeto a} \quad y_i\,(w^\top x_i + b) \ge 1 - \xi_i,\ \ \xi_i \ge 0,$$
+
+donde $\xi_i$ mide cuánto invade el margen el reclamo $i$. Con $C$ pequeño invadir es barato y el margen se
+ensancha. Con $C$ grande invadir es caro y la frontera se pega a los datos.
+
+Una SVM no produce probabilidades, solo una distancia con signo a la frontera. Como todo el parcial usa la regla
+$P > u$, cada SVM se envolvió en `CalibratedClassifierCV(..., ensemble=False)`. Es el reemplazo que recomienda
+scikit-learn para el antiguo `SVC(probability=True)`. La SVM se ajusta con todo el entrenamiento. Luego, con
+predicciones de validación cruzada interna sobre ese mismo entrenamiento, una curva sigmoide (calibración de
+Platt) convierte la distancia en probabilidad. Así la SVM se clasifica con la misma función `clasificar` que los
+demás modelos.
+
+El *kernel* y $C$ se eligen por costo y no por exactitud. La pregunta 6 muestra que la exactitud trata igual un
+fraude no detectado y una investigación innecesaria, aunque el primero cuesta el triple. Por coherencia, ambos se
+eligen con el costo medio en validación cruzada (VC) de cinco pliegues dentro del entrenamiento. La exactitud se
+reporta solo como referencia.
+
+```{python}
+#| label: svm-auxiliares
+def svm_pipe(kernel, C):
+    """Escalado + SVM calibrada (probabilidades de Platt), ajustado solo con el entrenamiento."""
+    return Pipeline([("escalar", StandardScaler()),
+                     ("clf", CalibratedClassifierCV(SVC(kernel=kernel, C=C),
+                                                    ensemble=False, cv=CV_FOLDS))])
+
+def svc_interno(pipe):
+    """La SVM ajustada con todo el entrenamiento que vive dentro del calibrador."""
+    return pipe.named_steps["clf"].calibrated_classifiers_[0].estimator
+
+def n_soporte(pipe):
+    return int(svc_interno(pipe).n_support_.sum())
+
+def costo_vc(modelo, X, y):
+    """Puntaje para cross_val_score: menos el costo total con la regla P > 0.5 (mayor es mejor)."""
+    return -costo(y, clasificar(modelo, X))[2]
+
+cv_svm = StratifiedKFold(n_splits=CV_FOLDS, shuffle=True, random_state=SEMILLA)
+
+def vc_svm(kernel, C, scoring):
+    """Puntajes de VC de la SVM dentro del entrenamiento."""
+    return cross_val_score(svm_pipe(kernel, C), X_train, y_train, cv=cv_svm, scoring=scoring)
+
+def fmt_costos(d):
+    """Costos medios de VC con un decimal; el resto de columnas, con DECIMALES."""
+    d = d.copy()
+    for c in [c for c in d.columns if c.startswith(("Costo VC", "Desv. costo VC"))]:
+        d[c] = d[c].map(lambda v: f"{v:.1f}")
+    return d
+
+nombre_kernel = {"linear": "lineal", "rbf": "RBF"}
+```
+
+## Partir y escalar {.unnumbered}
+
+Se usa la misma partición del parcial (ordenada por `id_reclamo`, con el primer 70 % para entrenar), para que la
+SVM compita en igualdad de condiciones. A diferencia del laboratorio de SVM, no se agrega una partición aleatoria
+con semilla, porque el enunciado no permite `train_test_split`. Igual que el KNN, la SVM mide distancias (al
+hiperplano, o entre reclamos dentro del *kernel* RBF), así que exige escalar. Sin ese paso, `dias_poliza`, que
+llega casi a 1500, decidiría sola la frontera. Por eso el `StandardScaler` va dentro del `Pipeline` y se ajusta
+solo con el entrenamiento.
+
+```{python}
+#| label: tbl-svm-escalar
+#| tbl-cap: "Control del escalado: media y desviación de cada variable estandarizada (parámetros del entrenamiento)."
+esc = StandardScaler().fit(X_train)          # fit SOLO con entrenamiento
+Xs_train, Xs_test = esc.transform(X_train), esc.transform(X_test)
+control_esc = pd.DataFrame({
+    "Variable": VARIABLES,
+    "Media entren.": Xs_train.mean(axis=0), "Desv. entren.": Xs_train.std(axis=0),
+    "Media prueba": Xs_test.mean(axis=0),   "Desv. prueba": Xs_test.std(axis=0)})
+tabla(control_esc)
+```
+
+```{python}
+#| label: texto-svm-escalar
+texto(f"En entrenamiento cada variable queda con media 0.000 y desviación 1.000, como corresponde. En prueba no "
+      f"son exactamente 0 y 1 (por ejemplo, `{VARIABLES[1]}` tiene media "
+      f"{control_esc.iloc[1]['Media prueba']:.3f}). Eso es correcto: la prueba se transforma con la media y la "
+      f"desviación del entrenamiento, sin que esos reclamos influyan en el escalado.")
+```
+
+## El experimento central: ¿recta o *kernel*? {.unnumbered}
+
+Se ajustó la misma SVM con las dos geometrías y $C = `{python} C_SVM_BASE`$. La decisión usa el costo medio en VC
+dentro del entrenamiento, por la razón expuesta en la pregunta 2: escoger con la prueba la convertiría en parte
+del ajuste. Si la diferencia de costo no supera la variabilidad entre pliegues, se prefiere el *kernel* lineal
+por ser el más simple. La exactitud y el costo en prueba se muestran solo como referencia.
+
+```{python}
+#| label: tbl-svm-recta-kernel
+#| tbl-cap: "La misma SVM con dos geometrías (C = 1). Costo VC: costo medio por pliegue de validación cruzada."
+svm_k = {k: svm_pipe(k, C_SVM_BASE).fit(X_train, y_train) for k in KERNELS_SVM}
+filas = []
+for k, m in svm_k.items():
+    s_costo = -vc_svm(k, C_SVM_BASE, costo_vc)
+    filas.append({"Kernel": nombre_kernel[k], "Vectores de soporte": n_soporte(m),
+                  "Exactitud entren.": accuracy_score(y_train, clasificar(m, X_train)),
+                  "Exactitud VC": vc_svm(k, C_SVM_BASE, "accuracy").mean(),
+                  "Costo VC": s_costo.mean(), "Desv. costo VC": s_costo.std(),
+                  "Costo prueba": costo(y_test, clasificar(m, X_test))[2]})
+recta_kernel = pd.DataFrame(filas)
+rk = recta_kernel.set_index("Kernel")
+sd_k = recta_kernel["Desv. costo VC"].max()
+# El RBF solo se prefiere si mejora al lineal por más que la variabilidad entre pliegues
+KERNEL_SVM = "rbf" if rk.loc["lineal", "Costo VC"] - rk.loc["RBF", "Costo VC"] > sd_k else "linear"
+tabla(fmt_costos(recta_kernel))
+```
+
+```{python}
+#| label: fig-svm-zonas
+#| fig-cap: "Zonas de decisión de la SVM (regla P > 0.5) en el plano días de póliza × reclamos previos, con el monto fijo en su mediana de entrenamiento. Solo se dibujan los reclamos de entrenamiento con monto en el tercio central, para que los puntos correspondan al corte (con ligera dispersión vertical)."
+#| fig-width: 6.8
+#| fig-height: 3
+med_monto = np.median(X_train[:, 0])
+q_inf, q_sup = np.percentile(X_train[:, 0], [100 / 3, 200 / 3])
+banda = (X_train[:, 0] >= q_inf) & (X_train[:, 0] <= q_sup)
+g_dias = np.linspace(X[:, 1].min(), X[:, 1].max(), 300)
+g_prev = np.linspace(-0.5, X[:, 2].max() + 0.5, 200)
+G1, G2 = np.meshgrid(g_dias, g_prev)
+rejilla = np.c_[np.full(G1.size, med_monto), G1.ravel(), G2.ravel()]
+rng = np.random.default_rng(SEMILLA)
+jit = rng.uniform(-0.2, 0.2, len(y_train))
+fig, axs = plt.subplots(1, 2, figsize=(6.8, 3), sharey=True)
+for ax, (k, m) in zip(axs, svm_k.items()):
+    z = clasificar(m, rejilla).reshape(G1.shape)
+    ax.contourf(G1, G2, z, levels=[-0.5, 0.5, 1.5], colors=[C_AZUL, C_ROJO], alpha=0.15)
+    for c, col in ((0, C_AZUL), (1, C_ROJO)):
+        s = banda & (y_train == c)
+        ax.scatter(X_train[s, 1], X_train[s, 2] + jit[s], s=8, color=col, alpha=0.7,
+                   label="Fraude" if c else "Sin fraude")
+    ax.set_title(f"Kernel {nombre_kernel[k]} · costo VC {rk.loc[nombre_kernel[k], 'Costo VC']:.1f}",
+                 fontsize=9)
+    ax.set_xlabel("dias_poliza"); ax.grid(False)
+axs[0].set_ylabel("reclamos_previos"); axs[0].legend(fontsize=7, loc="upper right")
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| label: texto-svm-recta-kernel
+c_lin, c_rbf = rk.loc["lineal", "Costo VC"], rk.loc["RBF", "Costo VC"]
+t_lin, t_rbf = rk.loc["lineal", "Costo prueba"], rk.loc["RBF", "Costo prueba"]
+costo_perezoso = COSTO_FN * int(y_test.sum())
+tasa_prev = pd.Series(y_train).groupby(X_train[:, 2]).mean()
+tasa_dias = pd.Series(y_train).groupby(pd.qcut(X_train[:, 1], 4)).mean()
+tasa_monto = pd.Series(y_train).groupby(pd.qcut(X_train[:, 0], 4)).mean()
+monto_mono = tasa_monto.is_monotonic_increasing
+supera = abs(c_lin - c_rbf) > sd_k
+decision = ("Se elige el *kernel* RBF, porque mejora al lineal por más que la variabilidad entre pliegues."
+            if KERNEL_SVM == "rbf" else
+            "Se elige el *kernel* lineal: el RBF no lo mejora por más que la variabilidad entre pliegues, y "
+            "ante un empate se prefiere el modelo más simple.")
+mismo_orden = (c_lin < c_rbf) == (t_lin < t_rbf)
+texto(f"En VC, el *kernel* lineal tiene un costo medio de {c_lin:.1f} por pliegue y el RBF, {c_rbf:.1f}. La "
+      f"desviación entre pliegues llega a {sd_k:.1f}, así que la diferencia ({abs(c_lin - c_rbf):.1f}) "
+      f"{'supera' if supera else 'no supera'} esa variabilidad. {decision} En prueba el orden "
+      f"{'se mantiene' if mismo_orden else 'se invierte'}: costo {t_lin} con el lineal y {t_rbf} con el RBF. "
+      f"Ambos quedan muy por debajo del costo del perezoso ({costo_perezoso}).")
+if KERNEL_SVM == "linear":
+    texto(f"Los datos sugieren por qué la recta basta. En el entrenamiento, la proporción de fraude sube casi "
+          f"siempre con `reclamos_previos`: va de {100 * tasa_prev.iloc[0]:.1f} % con 0 reclamos a "
+          f"{100 * tasa_prev.iloc[-1]:.1f} % con {int(tasa_prev.index[-1])}. En cambio, baja con `dias_poliza`: "
+          f"va de {100 * tasa_dias.iloc[0]:.1f} % en el primer cuartil a {100 * tasa_dias.iloc[-1]:.1f} % en el "
+          f"último. En `monto` la tendencia también es creciente, "
+          + ("y estricta: " if monto_mono else "aunque con altibajos: ")
+          + f"el fraude va de {100 * tasa_monto.iloc[0]:.1f} % en el primer cuartil a "
+          f"{100 * tasa_monto.iloc[-1]:.1f} % en el último"
+          + ("." if monto_mono else
+             f", con un descenso en el tercero ({100 * tasa_monto.iloc[2]:.1f} % frente a "
+             f"{100 * tasa_monto.iloc[1]:.1f} %).")
+          + f" Cuando el riesgo cambia en una sola dirección por variable, es probable que un plano separe "
+          f"tan bien como una frontera curva. El RBF ajusta mejor el entrenamiento (exactitud "
+          f"{rk.loc['RBF', 'Exactitud entren.']:.3f} frente a {rk.loc['lineal', 'Exactitud entren.']:.3f}), "
+          f"pero esa ventaja no aparece en la VC. Es el caso opuesto al laboratorio de transacciones con tarjeta, "
+          f"donde el fraude estaba en los dos extremos del monto y ninguna recta podía separarlo.")
+else:
+    texto("La curvatura del RBF aporta en estos datos: alguna variable cambia el riesgo en más de una dirección, "
+          "y un plano no alcanza a separar las clases.")
+```
+
+## Elegir $C$ con el *kernel* escogido {.unnumbered}
+
+```{python}
+#| label: tbl-svm-barrido
+#| tbl-cap: "Efecto de C sobre el costo, la exactitud y el número de vectores de soporte (C se elige con el menor Costo VC; ante un empate, el mayor)."
+filas = []
+for c in C_CANDIDATOS:
+    m = svm_pipe(KERNEL_SVM, c).fit(X_train, y_train)
+    s_costo = -vc_svm(KERNEL_SVM, c, costo_vc)
+    filas.append({"C": c,
+                  "Exactitud entren.": accuracy_score(y_train, clasificar(m, X_train)),
+                  "Exactitud VC": vc_svm(KERNEL_SVM, c, "accuracy").mean(),
+                  "Costo VC": s_costo.mean(), "Desv. costo VC": s_costo.std(),
+                  "Costo prueba": costo(y_test, clasificar(m, X_test))[2],
+                  "Vectores de soporte": n_soporte(m)})
+barrido = pd.DataFrame(filas)
+empate = np.isclose(barrido["Costo VC"], barrido["Costo VC"].min())
+C_SVM = float(barrido.loc[empate, "C"].max())       # entre valores empatados, el C mayor
+
+svm = svm_pipe(KERNEL_SVM, C_SVM).fit(X_train, y_train)     # SVM final
+
+d = fmt_costos(barrido)
+d["C"] = d["C"].map(lambda v: f"{v:g}")
+tabla(d)
+```
+
+```{python}
+#| label: fig-svm-barrido
+#| fig-cap: "Costo medio por pliegue de VC (con su desviación) y exactitud de la SVM según C. La línea discontinua marca el C elegido."
+#| fig-width: 7
+#| fig-height: 3
+fig, (a1, a2) = plt.subplots(1, 2, figsize=(7, 3))
+a1.errorbar(barrido["C"], barrido["Costo VC"], yerr=barrido["Desv. costo VC"], marker="o", ms=4,
+            color=C_MORADO, capsize=3)
+a1.set(xscale="log", xlabel="C", ylabel="Costo medio por pliegue (VC)")
+a2.plot(barrido["C"], barrido["Exactitud entren."], marker="o", ms=4, color=C_GRIS, label="Entrenamiento")
+a2.plot(barrido["C"], barrido["Exactitud VC"], marker="^", ms=4, color=C_VERDE, label="VC")
+a2.axhline(tasa_base_train, color=C_ROJO, ls=":", lw=1, label="Tasa base (entren.)")
+a2.set(xscale="log", xlabel="C", ylabel="Exactitud")
+a2.legend(fontsize=7)
+for a in (a1, a2):
+    a.axvline(C_SVM, color="black", ls="--", lw=1)
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| label: texto-svm-barrido
+b0, b1 = barrido.iloc[0], barrido.iloc[-1]
+fila_c = barrido.loc[barrido["C"] == C_SVM].iloc[0]
+empatados = barrido.loc[empate & (barrido["C"] != C_SVM), "C"].tolist()
+seg_c = barrido.loc[~empate].sort_values("Costo VC").iloc[0]
+equiv_c = seg_c["Costo VC"] - fila_c["Costo VC"] <= fila_c["Desv. costo VC"]
+saturado = np.isclose(barrido.iloc[0]["Costo VC"], barrido.iloc[1]["Costo VC"])
+borde = C_SVM in (min(C_CANDIDATOS), max(C_CANDIDATOS)) and not saturado
+monotono = all(np.diff(barrido["Vectores de soporte"]) <= 0)
+rango_acc = barrido["Exactitud VC"].max() - barrido["Exactitud VC"].min()
+partes_c = [f"La VC elige $C = {C_SVM:g}$, con un costo medio de {fila_c['Costo VC']:.1f} por pliegue "
+            f"(desviación {fila_c['Desv. costo VC']:.1f}) y {int(fila_c['Vectores de soporte'])} vectores de soporte."]
+if empatados:
+    partes_c.append(f"Con $C = {unir(f'{c:g}' for c in empatados)}$ el costo es idéntico; entre valores "
+                    f"empatados se elige el mayor.")
+if saturado:
+    partes_c.append(f"Por debajo de $C = {barrido.iloc[1]['C']:g}$ el costo en VC deja de cambiar: la solución se "
+                    f"satura y reducir más $C$ no altera las predicciones. Por eso no hace falta extender más la "
+                    f"grilla.")
+if equiv_c:
+    partes_c.append(f"El siguiente valor con otro costo, $C = {seg_c['C']:g}$, cuesta {seg_c['Costo VC']:.1f}, "
+                    f"una diferencia "
+                    f"menor que esa desviación. Por lo tanto, la elección de $C$ es poco concluyente: varios "
+                    f"valores rinden prácticamente igual.")
+if borde:
+    partes_c.append("Además, el valor elegido está en el borde de la grilla, así que un $C$ fuera del rango "
+                    "explorado podría rendir algo mejor.")
+partes_c.append(f"Los vectores de soporte {'bajan' if monotono else 'tienden a bajar'} de "
+                f"{int(b0['Vectores de soporte'])} ({100 * b0['Vectores de soporte'] / n_train:.1f} % del "
+                f"entrenamiento) con $C = {b0['C']:g}$ a {int(b1['Vectores de soporte'])} "
+                f"({100 * b1['Vectores de soporte'] / n_train:.1f} %) con $C = {b1['C']:g}$.")
+partes_c.append("Con $C$ pequeño invadir el margen es barato, así que el margen se ensancha y más reclamos "
+                "quedan dentro de él. Con $C$ grande, el margen se angosta.")
+if rango_acc < 0.01:
+    partes_c.append(f"La exactitud en VC casi no cambia con $C$: varía apenas {rango_acc:.3f} en todo el barrido. "
+                    f"Con un *kernel* lineal y tres variables, la frontera tiene pocos grados de libertad y queda "
+                    f"poco espacio para sobreajustar.")
+else:
+    partes_c.append(f"La exactitud en VC varía {rango_acc:.3f} en el barrido, y con $C$ grande la frontera "
+                    f"tiende a pegarse a los datos.")
+texto(" ".join(partes_c) + "\n\nConviene recordar la dirección del parámetro: en la SVM, un $C$ grande significa "
+      "menos regularización. Es la misma $C$ de `LogisticRegression`.")
+```
+
+## Los vectores de soporte {.unnumbered}
+
+```{python}
+#| label: tbl-svm-soporte
+#| tbl-cap: "Vectores de soporte de la SVM final y comprobación de que bastan para reproducir la frontera."
+svc = svc_interno(svm)
+n_sv = int(svc.n_support_.sum())
+sv_idx = svc.support_
+# Comprobación: reentrenar SOLO con los vectores de soporte da la misma frontera
+solo_sv = SVC(kernel=KERNEL_SVM, C=C_SVM).fit(Xs_train[sv_idx], y_train[sv_idx])
+coincide = (solo_sv.predict(Xs_test) == svc.predict(Xs_test)).mean()
+soporte = pd.DataFrame([{"Entrenamiento": n_train, "Vectores de soporte": n_sv,
+                         "Sin fraude": int(svc.n_support_[0]), "Fraude": int(svc.n_support_[1]),
+                         "Proporción (%)": 100 * n_sv / n_train,
+                         "Coincidencia solo-SV (%)": 100 * coincide}])
+tabla(soporte, decimales=1)
+```
+
+```{python}
+#| label: fig-svm-soporte
+#| fig-cap: "Zonas de decisión de la SVM final (regla P > 0.5) en el plano días de póliza × reclamos previos, con el monto fijo en su mediana de entrenamiento. Se dibujan los reclamos de entrenamiento con monto en el tercio central; los vectores de soporte van marcados con círculo negro."
+#| fig-width: 6
+#| fig-height: 3.2
+es_sv = np.zeros(n_train, dtype=bool); es_sv[sv_idx] = True
+fig, ax = plt.subplots()
+z_final = clasificar(svm, rejilla).reshape(G1.shape)
+ax.contourf(G1, G2, z_final, levels=[-0.5, 0.5, 1.5], colors=[C_AZUL, C_ROJO], alpha=0.15)
+for c, col in ((0, C_AZUL), (1, C_ROJO)):
+    s = banda & (y_train == c)
+    ax.scatter(X_train[s, 1], X_train[s, 2] + jit[s], s=8, color=col, alpha=0.7,
+               label="Fraude" if c else "Sin fraude")
+sv_banda = banda & es_sv
+ax.scatter(X_train[sv_banda, 1], X_train[sv_banda, 2] + jit[sv_banda], s=40, facecolors="none",
+           edgecolors="black", linewidths=0.7, label="Vector de soporte")
+ax.grid(False)
+ax.set_xlabel("dias_poliza"); ax.set_ylabel("reclamos_previos"); ax.legend(fontsize=7, ncol=3,
+          loc="upper center", bbox_to_anchor=(0.5, 1.15))
+plt.show()
+```
+
+```{python}
+#| label: texto-svm-soporte
+texto(f"De los {n_train} reclamos de entrenamiento, {n_sv} ({100 * n_sv / n_train:.1f} %) son vectores de "
+      f"soporte: {int(svc.n_support_[0])} sin fraude y {int(svc.n_support_[1])} con fraude. El reentrenamiento "
+      f"con solo esos reclamos lo confirma: sus predicciones sobre los {n_test} reclamos de prueba coinciden en un "
+      f"{100 * coincide:.1f} % con las de la SVM completa. La proporción es alta porque las clases se solapan, por "
+      f"ejemplo, con fraudes en pólizas antiguas y pocos reclamos previos. Además, un $C$ pequeño ensancha el "
+      f"margen y deja más reclamos dentro de él. Aun así, para calificar un reclamo nuevo basta guardar esos "
+      f"{n_sv} puntos con sus pesos, el sesgo y el escalador. El KNN, en cambio, necesita los {n_train} reclamos "
+      f"para predecir.")
+```
+
+## Resultados de la SVM en entrenamiento y prueba {.unnumbered}
+
+```{python}
+#| label: tbl-svm-tablero
+#| tbl-cap: "Métricas de la SVM final en entrenamiento y prueba (umbral 0.5)."
+tablero_svm = pd.DataFrame([
+    {"Conjunto": "Entrenamiento", "n": n_train, "Tasa base": tasa_base_train,
+     **metricas(y_train, clasificar(svm, X_train))},
+    {"Conjunto": "Prueba", "n": n_test, "Tasa base": tasa_base,
+     **metricas(y_test, clasificar(svm, X_test))}])
+tabla(tablero_svm)
+```
+
+```{python}
+#| label: fig-svm-tablero
+#| fig-cap: "Métricas de la SVM final en entrenamiento y prueba. La línea punteada es la tasa base de la prueba."
+#| fig-width: 6
+#| fig-height: 3.2
+METR = ["Exactitud", "Precisión", "Recall", "F1"]
+x = np.arange(len(METR))
+fig, ax = plt.subplots()
+for desp, fila, col in ((-0.18, 0, C_GRIS), (0.18, 1, C_AZUL)):
+    barras = ax.bar(x + desp, tablero_svm.loc[fila, METR].astype(float), 0.36, color=col,
+                    label=tablero_svm.loc[fila, "Conjunto"])
+    for b in barras:
+        ax.text(b.get_x() + b.get_width() / 2, b.get_height() + 0.01, f"{b.get_height():.3f}",
+                ha="center", fontsize=7)
+ax.axhline(tasa_base, color=C_ROJO, ls=":", lw=1, label="Tasa base (prueba)")
+ax.set_xticks(x); ax.set_xticklabels(METR); ax.set_ylim(0, 1.1); ax.set_ylabel("Valor de la métrica")
+ax.legend(fontsize=8, ncol=3, loc="upper center", bbox_to_anchor=(0.5, 1.15))
+plt.show()
+```
+
+```{python}
+#| label: texto-svm-tablero
+ent, pru = tablero_svm.iloc[0], tablero_svm.iloc[1]
+brecha_svm = ent["Exactitud"] - pru["Exactitud"]
+acc_vc_svm = barrido.loc[barrido["C"] == C_SVM, "Exactitud VC"].iloc[0]
+if abs(brecha_svm) < 0.05:
+    lectura_brecha = ("Una brecha tan pequeña indica que la SVM no memoriza el entrenamiento, a diferencia del "
+                      "KNN con $k=1$. ")
+elif ent["Exactitud"] - acc_vc_svm < 0.02:
+    lectura_brecha = (f"Esa brecha no parece sobreajuste: la exactitud en VC ({acc_vc_svm:.3f}) casi coincide con "
+                      f"la de entrenamiento. Es más probable que refleje diferencias entre la prueba y el "
+                      f"entrenamiento. ")
+else:
+    lectura_brecha = "La brecha sugiere cierto sobreajuste, que conviene vigilar. "
+texto(f"La SVM final obtiene una exactitud de {ent['Exactitud']:.3f} en entrenamiento y {pru['Exactitud']:.3f} en "
+      f"prueba, una brecha de {brecha_svm:+.3f}. En prueba, su *recall* es {pru['Recall']:.3f} y su F1, "
+      f"{pru['F1']:.3f}. "
+      + lectura_brecha
+      + f"Las métricas de entrenamiento y prueba no son del todo comparables, porque la prueba tiene "
+        f"{100 * p_fraude_test:.1f} % de fraude y el entrenamiento, {100 * p_fraude_train:.1f} %.")
+```
+
+# Compare cinco competidores en la prueba: el perezoso, el KNN escalado, el árbol, el bosque y la SVM {.unnumbered}
+
+Con los cuatro modelos ajustados, se compararon en la misma prueba y con el umbral de 0.5 contra un clasificador
+perezoso (`DummyClassifier(strategy="most_frequent")`). El perezoso siempre predice la clase mayoritaria del
+entrenamiento (clase `{python} cls_may_train`) y no mira ninguna variable. Es la referencia mínima: si un modelo
+no lo supera en lo que importa, su complejidad no se justifica.
+
+La comparación no es del todo pareja, y conviene advertirlo antes de leer los resultados. El *kernel* y el $C$ de
+la SVM se eligieron con VC dentro del entrenamiento. En cambio, el KNN ($k=7$), el árbol (profundidad 2) y el
+bosque (100 árboles, con los demás parámetros por defecto) usan los valores que fija el enunciado, sin ajuste.
+Por lo tanto, una ventaja de la SVM en la prueba puede
+deberse en parte a ese ajuste adicional y no solo al tipo de modelo. La validación cruzada anidada del final de
+esta sección corrige ese sesgo.
+
+```{python}
+#| label: comparacion
+perezoso = DummyClassifier(strategy="most_frequent").fit(X_train, y_train)
+modelos = {
+    "Perezoso": perezoso,
+    f"KNN escalado (k={K_PRINCIPAL})": knn,
+    f"Árbol (prof. {PROFUNDIDAD_ARBOL})": arbol,
+    f"Bosque ({N_ARBOLES_BOSQUE} árboles)": bosque,
+    f"SVM {nombre_kernel[KERNEL_SVM]} (C={C_SVM:g})": svm,
+}
+preds = {n: clasificar(m, X_test) for n, m in modelos.items()}
+probs = {n: proba1(m, X_test) for n, m in modelos.items()}
+res = pd.DataFrame([{"Competidor": n, **metricas(y_test, preds[n])} for n in modelos])
+```
+
+## Matrices de confusión
+
+```{python}
+#| label: matrices-competidores
+for n in modelos:
+    texto(f"\\needspace{{10\\baselineskip}}Competidor: {n}")   # rótulo y matriz en la misma página
+    display(tabla(matriz_tabla(y_test, preds[n]), index=True))
+    texto("")
+```
+
+En cada matriz las filas son la condición real y las columnas la predicción, y cada casilla lleva su rótulo. En
+la diagonal están los aciertos: los verdaderos negativos (VN), reclamos legítimos que se pagan, y los verdaderos
+positivos (VP), fraudes detectados. Arriba a la derecha quedan los falsos positivos (FP), reclamos legítimos que
+se investigarían sin necesidad. Abajo a la izquierda quedan los falsos negativos (FN), fraudes que se pagarían
+sin detectarlos. Esa distinción se retoma en la pregunta 6.
+
+```{python}
+#| label: fig-matrices
+#| fig-cap: "Matrices de confusión de los cinco competidores (conteos en prueba)."
+#| fig-width: 7.5
+#| fig-height: 5
+fig, axs = plt.subplots(2, 3, figsize=(7.5, 5))
+axs.ravel()[-1].axis("off")
+for ax, n in zip(axs.ravel(), modelos):
+    m = confusion_matrix(y_test, preds[n], labels=[0, 1])
+    ax.imshow(m, cmap="Blues")
+    rotulos = [["VN", "FP"], ["FN", "VP"]]
+    for (i, j), v in np.ndenumerate(m):
+        ax.text(j, i, f"{rotulos[i][j]} = {v}", ha="center", va="center",
+                color="white" if v > m.max() / 2 else "black", fontsize=10)
+    ax.set_xticks([0, 1]); ax.set_xticklabels(["Sin fraude", "Fraude"])
+    ax.set_yticks([0, 1]); ax.set_yticklabels(["Sin fraude", "Fraude"])
+    ax.set_xlabel("Predicho"); ax.set_ylabel("Real"); ax.set_title(n, fontsize=9); ax.grid(False)
+plt.tight_layout(); plt.show()
+```
+
+## Tabla de métricas
+
+```{python}
+#| label: tbl-comparacion
+#| tbl-cap: "Exactitud, precisión, recall y F1 de los competidores en la prueba (zero_division=0)."
+tabla(res)
+```
+
+Para leer la tabla conviene tener presente qué mide cada métrica.
+
+| Métrica | Fórmula | Qué mide en este problema |
+|:--|:--:|:--|
+| Exactitud | $\frac{VP+VN}{n}$ | Proporción de reclamos bien clasificados |
+| Precisión | $\frac{VP}{VP+FP}$ | De los reclamos marcados como fraude, cuántos lo eran |
+| *Recall* (sensibilidad) | $\frac{VP}{VP+FN}$ | De los fraudes reales, cuántos se detectaron |
+| F1 | $\frac{2PR}{P+R}$ | Equilibrio entre precisión y *recall* |
+
+```{python}
+#| label: texto-svm-vs-modelos
+nom_svm = list(modelos)[-1]
+fila_svm = res.set_index("Competidor").loc[nom_svm]
+rank = lambda c: int(res.iloc[1:][c].rank(ascending=False, method="min")[res["Competidor"] == nom_svm].iloc[0])
+texto(f"Con umbral 0.5, la SVM obtiene exactitud {fila_svm['Exactitud']:.3f}, precisión "
+      f"{fila_svm['Precisión']:.3f}, *recall* {fila_svm['Recall']:.3f} y F1 {fila_svm['F1']:.3f}. Entre los "
+      f"cuatro modelos queda en el puesto {rank('Exactitud')} por exactitud, {rank('Recall')} por *recall* y "
+      f"{rank('F1')} por F1 (1 = mejor).")
+```
+
+El F1 solo es alto si la precisión y el *recall* lo son a la vez. Se usó `zero_division=0` porque el perezoso
+nunca marca un fraude y su precisión sería $0/0$; en ese caso se reporta como 0.
+
+```{python}
+#| label: respuesta-p5
+lazy = res.iloc[0]
+mejor_f1 = res.sort_values(["F1", "Exactitud"], ascending=False).iloc[0]
+mejor_acc = res.sort_values("Exactitud", ascending=False).iloc[0]
+orden_acc = res.iloc[1:].sort_values("Exactitud", ascending=False)
+dif_acc_n = int(round((orden_acc.iloc[0]["Exactitud"] - orden_acc.iloc[1]["Exactitud"]) * n_test))
+orden_f1 = res.iloc[1:].sort_values("F1", ascending=False)
+dif_f1 = orden_f1.iloc[0]["F1"] - orden_f1.iloc[1]["F1"]
+if mejor_f1["Competidor"] == mejor_acc["Competidor"]:
+    quien = (f"{nombre(mejor_f1['Competidor'])} obtiene a la vez el mejor F1 ({mejor_f1['F1']:.3f}) y la mejor "
+             f"exactitud ({mejor_acc['Exactitud']:.3f})")
+else:
+    quien = (f"{nombre(mejor_f1['Competidor'])} obtiene el mejor F1 ({mejor_f1['F1']:.3f}) y "
+             f"{nombre(mejor_acc['Competidor'])} la mejor exactitud ({mejor_acc['Exactitud']:.3f})")
+texto(f"El perezoso alcanza una exactitud de {lazy['Exactitud']:.3f}, igual a la tasa base, pero con *recall* "
+      f"{lazy['Recall']:.3f} y F1 {lazy['F1']:.3f}: no detecta un solo fraude. Entre los modelos, {quien}. "
+      f"La mejor exactitud supera a la del perezoso por apenas "
+      f"{(mejor_acc['Exactitud'] - lazy['Exactitud']) * 100:.1f} puntos porcentuales. Esa ventaja pequeña "
+      f"esconde una diferencia grande en *recall*, que es lo que importa para detectar fraude.\n\n"
+      f"Las distancias entre los modelos son cortas. En exactitud, {nombre(orden_acc.iloc[0]['Competidor'])} "
+      f"aventaja {contraer('a', orden_acc.iloc[1]['Competidor'])} por {dif_acc_n} "
+      f"{'reclamo' if dif_acc_n == 1 else 'reclamos'} de {n_test}. En F1, {nombre(orden_f1.iloc[0]['Competidor'])} "
+      f"aventaja {contraer('a', orden_f1.iloc[1]['Competidor'])} por {dif_f1:.3f}. Con una sola partición, diferencias de ese tamaño no permiten declarar un ganador claro; la "
+      f"VC de la sección siguiente y los costos de la pregunta 6 ayudan a decidir.")
+```
+
+```{python}
+#| label: fig-metricas
+#| fig-cap: "Comparación de métricas de desempeño por competidor."
+#| fig-width: 6.8
+#| fig-height: 3.4
+cols = ["Exactitud", "Precisión", "Recall", "F1"]
+colores = [C_AZUL, C_ROJO, C_VERDE, C_GRIS]
+ancho = 0.2
+fig, ax = plt.subplots()
+for j, (c, col) in enumerate(zip(cols, colores)):
+    ax.bar(np.arange(len(res)) + (j - 1.5) * ancho, res[c], ancho, label=c, color=col)
+ax.set_xticks(np.arange(len(res)))
+ax.set_xticklabels([n.replace(" (", "\n(") for n in res["Competidor"]], fontsize=8)
+ax.set_ylim(0, 1.05); ax.set_ylabel("Valor de la métrica")
+ax.legend(ncol=4, loc="upper center", bbox_to_anchor=(0.5, 1.15))
+plt.show()
+```
+
+## Análisis adicional: curva ROC e importancia de variables
+
+La tabla anterior evalúa un único umbral y una única partición. Para una visión más completa se revisaron el
+orden de los reclamos por riesgo y las variables que usa cada modelo. La estabilidad con otras particiones se
+evalúa después, con validación cruzada.
+
+```{python}
+#| label: fig-roc
+#| fig-cap: "Curvas ROC de los competidores (AUC entre paréntesis)."
+#| fig-width: 5
+#| fig-height: 4
+auc = {n: roc_auc_score(y_test, p) for n, p in probs.items()}
+fig, ax = plt.subplots()
+for (n, p), col in zip(probs.items(), colores + [C_MORADO]):
+    fpr, tpr, _ = roc_curve(y_test, p)
+    ax.plot(fpr, tpr, color=col, label=f"{n} ({auc[n]:.2f})")
+ax.plot([0, 1], [0, 1], color="black", ls=":", lw=1)
+ax.set_xlabel("Tasa de falsos positivos"); ax.set_ylabel("Tasa de verdaderos positivos")
+ax.legend(fontsize=8, loc="lower right")
+plt.show()
+```
+
+La curva de característica operativa del receptor (ROC) recorre todos los umbrales a la vez. Compara los fraudes
+detectados con los reclamos legítimos marcados por error. Su área bajo la curva (AUC) es la probabilidad de que
+el modelo asigne más riesgo a un fraude que a un no fraude escogidos al azar. El perezoso queda en 0.5, sobre la
+diagonal, y 1 sería una separación perfecta. Como el AUC no depende del umbral, un modelo puede ordenar mejor los
+reclamos y aun así tener un F1 más bajo con 0.5.
+
+```{python}
+#| label: fig-importancias
+#| fig-cap: "Importancia de las variables según el árbol de decisión y el bosque aleatorio."
+#| fig-width: 5.5
+#| fig-height: 3
+imp = pd.DataFrame({"Árbol": arbol.feature_importances_,
+                    "Bosque": bosque.feature_importances_}, index=VARIABLES)
+fig, ax = plt.subplots()
+y_pos = np.arange(len(VARIABLES))
+ax.barh(y_pos - 0.2, imp["Árbol"],  0.4, color=C_AZUL, label="Árbol")
+ax.barh(y_pos + 0.2, imp["Bosque"], 0.4, color=C_ROJO, label="Bosque")
+ax.set_yticks(y_pos); ax.set_yticklabels(VARIABLES); ax.invert_yaxis()
+ax.set_xlabel("Importancia (reducción de impureza)"); ax.legend()
+plt.show()
+```
+
+La SVM no aparece en esta figura porque no mide la importancia por reducción de impureza. Con *kernel* lineal,
+sus coeficientes sobre las variables estandarizadas cumplen un papel parecido. El signo indica hacia qué clase
+empuja cada variable y el tamaño, cuánto pesa.
+
+```{python}
+#| label: tbl-svm-coef
+#| tbl-cap: "Coeficientes de la SVM final sobre las variables estandarizadas (solo si el kernel es lineal)."
+if KERNEL_SVM == "linear":
+    coef = pd.DataFrame({"Variable": VARIABLES, "Coeficiente w": svc.coef_[0]})
+    coef["Dirección"] = np.where(coef["Coeficiente w"] > 0, "aumenta el riesgo", "reduce el riesgo")
+    display(tabla(coef))
+else:
+    texto("El *kernel* elegido es RBF, que no tiene coeficientes por variable.")
+```
+
+```{python}
+#| label: interpretacion-roc-importancias
+orden_auc = sorted(((a, n) for n, a in auc.items() if n != "Perezoso"), reverse=True)
+mej_auc, seg_auc = orden_auc[0][1], orden_auc[1][1]
+top_a, top_b = imp["Árbol"].idxmax(), imp["Bosque"].idxmax()
+if top_a != top_b:
+    vars_txt = (f"el árbol se apoya sobre todo en `{top_a}` (importancia {imp.loc[top_a, 'Árbol']:.2f}), "
+                f"mientras que el bosque reparte el peso y destaca `{top_b}` ({imp.loc[top_b, 'Bosque']:.2f}). "
+                f"No es una contradicción. El árbol de profundidad 2 solo hace tres cortes y concentra la "
+                f"importancia en la variable de la raíz. El bosque, en cambio, crece árboles profundos y restringe "
+                f"las variables en cada corte. Además, esta medida tiende a favorecer a las variables con muchos "
+                f"valores distintos, como `monto` y `dias_poliza`.")
+else:
+    vars_txt = (f"ambos modelos coinciden en que `{top_a}` es la variable más influyente (importancia "
+                f"{imp.loc[top_a, 'Árbol']:.2f} en el árbol y {imp.loc[top_b, 'Bosque']:.2f} en el bosque).")
+cerca = auc[mej_auc] - auc[seg_auc] < 0.01
+texto(f"El AUC más alto lo tiene {nombre(mej_auc)} ({auc[mej_auc]:.3f}), lo que indica que es el que mejor "
+      f"ordena los reclamos por riesgo"
+      + (f", aunque {nombre(seg_auc)} queda prácticamente igual ({auc[seg_auc]:.3f})" if cerca else "")
+      + f". En cuanto a las variables, {vars_txt}")
+```
+
+## Validación cruzada de los cinco competidores
+
+Una sola partición puede favorecer a un modelo por azar, sobre todo con una prueba de `{python} n_test` reclamos. Por eso los
+cinco competidores se evaluaron también con validación cruzada (VC) estratificada de 5 pliegues dentro del
+entrenamiento. La prueba no interviene en este análisis. Cada reclamo de entrenamiento sirve una vez como
+validación, y en cada pliegue se miden la exactitud, el F1, el AUC y el costo 3·FN + 1·FP con el umbral 0.5 y
+con el umbral propio de `{python} UMBRAL_PROPIO`.
+
+La SVM requiere un cuidado adicional. Su *kernel* y su $C$ se eligieron con VC sobre el mismo entrenamiento, así
+que evaluarla con esos valores fijos daría una cifra optimista. Para evitarlo se usó VC anidada: en cada pliegue
+externo, una búsqueda interna de 5 pliegues elige el *kernel* y $C$ por costo, solo con los otros cuatro
+pliegues. El pliegue que se evalúa nunca participa en la elección. Ante empates de costo se prefiere el *kernel*
+lineal y el $C$ mayor, como en la selección principal. Además, la búsqueda interna prueba el *kernel* y $C$ de
+forma conjunta, no uno después del otro.
+
+Para decidir si dos modelos difieren de verdad no basta con comparar sus medias. Como todos se evaluaron en los
+mismos pliegues, la comparación se hace pliegue a pliegue: se cuenta en cuántos gana cada uno y se aplica una
+prueba t pareada a las diferencias $d_i$ entre ambos. Los pliegues comparten la mayor parte del entrenamiento, así
+que esas diferencias no son independientes y la prueba t usual subestima su varianza. Por eso se usa la
+corrección de Nadeau y Bengio (2003)^[Nadeau, C. y Bengio, Y. (2003). Inference for the generalization error.
+*Machine Learning*, 52(3), 239-281.]:
+
+$$t = \frac{\bar d}{\sqrt{\left(\frac{1}{k} + \frac{n_{val}}{n_{ent}}\right) s_d^2}}, \qquad
+\frac{n_{val}}{n_{ent}} = \frac{1}{k-1},$$
+
+con $k - 1$ grados de libertad. Dos modelos se consideran equivalentes cuando $p \geq$ `{python} ALFA`.
+
+```{python}
+#| label: cv-competidores
+cv = StratifiedKFold(n_splits=CV_FOLDS, shuffle=True, random_state=SEMILLA)
+cv_interna = StratifiedKFold(n_splits=CV_FOLDS, shuffle=True, random_state=SEMILLA + 1)
+f1_cero = make_scorer(f1_score, zero_division=0)
+puntajes_vc = {"exactitud": "accuracy", "f1": f1_cero, "auc": "roc_auc", "costo": costo_vc,
+               "costo_u": lambda m, X, y: -costo(y, clasificar(m, X, UMBRAL_PROPIO))[2]}
+col_cu, col_dcu = f"Costo VC {UMBRAL_PROPIO}", f"Desv. costo VC {UMBRAL_PROPIO}"
+
+def elegir_svm(r):
+    """Menor costo medio de la VC interna; ante empate, el kernel lineal y luego el C mayor."""
+    costo_m = -np.asarray(r["mean_test_score"])
+    empatados = np.flatnonzero(np.isclose(costo_m, costo_m.min()))
+    return int(max(empatados, key=lambda i: (r["params"][i]["clf__estimator__kernel"] == "linear",
+                                             r["params"][i]["clf__estimator__C"])))
+
+svm_anidada = GridSearchCV(svm_pipe("linear", C_SVM_BASE),
+                           {"clf__estimator__kernel": KERNELS_SVM, "clf__estimator__C": C_CANDIDATOS},
+                           scoring=costo_vc, cv=cv_interna, refit=elegir_svm)
+
+filas, puntajes, costos_pl = [], {}, {}
+for n, m in modelos.items():
+    es_svm = n == nom_svm
+    r = cross_validate(svm_anidada if es_svm else clone(m), X_train, y_train, cv=cv,
+                       scoring=puntajes_vc, return_estimator=es_svm)
+    puntajes[n] = r["test_f1"]
+    costos_pl[n] = {0.5: -r["test_costo"], UMBRAL_PROPIO: -r["test_costo_u"]}
+    if es_svm:
+        externos = r
+    filas.append({"Competidor": n, "Exactitud": r["test_exactitud"].mean(), "AUC": r["test_auc"].mean(),
+                  "F1 medio": r["test_f1"].mean(), "Desv. est.": r["test_f1"].std(),
+                  "F1 mín.": r["test_f1"].min(), "F1 máx.": r["test_f1"].max(),
+                  "Costo VC": -r["test_costo"].mean(), "Desv. costo VC": r["test_costo"].std(),
+                  col_cu: -r["test_costo_u"].mean(), col_dcu: r["test_costo_u"].std()})
+cv_res = pd.DataFrame(filas)
+
+elecciones = pd.DataFrame([{"Pliegue": i + 1,
+                            "Kernel": nombre_kernel[e.best_params_["clf__estimator__kernel"]],
+                            "C": f"{e.best_params_['clf__estimator__C']:g}",
+                            "Costo VC interno": -e.cv_results_["mean_test_score"][e.best_index_],
+                            "F1 externo": externos["test_f1"][i],
+                            "Costo externo": int(-externos["test_costo"][i])}
+                           for i, e in enumerate(externos["estimator"])])
+```
+
+```{python}
+#| label: tbl-cv
+#| tbl-cap: "Validación cruzada estratificada de 5 pliegues dentro del entrenamiento (la SVM, con VC anidada). Costo VC (umbral 0.5) y Costo VC 0.3 (umbral propio) son por pliegue; entre paréntesis, su desviación."
+corto = cv_res["Competidor"].str.replace(r" escalado| \(.*\)$| lineal| RBF", "", regex=True)
+tabla_cv = cv_res.assign(Competidor=corto,
+                         **{"Costo VC": [f"{m:.1f} ({d:.1f})" for m, d in zip(cv_res["Costo VC"],
+                                                                         cv_res["Desv. costo VC"])],
+                            col_cu: [f"{m:.1f} ({d:.1f})" for m, d in zip(cv_res[col_cu], cv_res[col_dcu])]})
+tabla(tabla_cv[["Competidor", "Exactitud", "F1 medio", "Desv. est.", "AUC", "Costo VC", col_cu]], DECIMALES)
+```
+
+```{python}
+#| label: tbl-cv-anidada
+#| tbl-cap: "VC anidada de la SVM: *kernel* y $C$ elegidos por la búsqueda interna en cada pliegue externo, y su resultado en ese pliegue."
+tabla(elecciones.assign(**{"Costo VC interno": elecciones["Costo VC interno"].map(lambda v: f"{v:.1f}")}))
+```
+
+```{python}
+#| label: interpretacion-cv
+n_pliegue = n_train // CV_FOLDS
+sin_lazy = cv_res.iloc[1:]
+
+def pareada(ventaja):
+    """Prueba t pareada por pliegue con la corrección de Nadeau y Bengio (2003).
+    `ventaja` > 0 en los pliegues que gana el modelo líder. Devuelve (media, pliegues ganados, p)."""
+    d = np.asarray(ventaja, dtype=float)
+    k, var = len(d), d.var(ddof=1)
+    if var == 0:
+        return d.mean(), int((d > 0).sum()), (1.0 if d.mean() == 0 else 0.0)
+    t = d.mean() / np.sqrt((1 / k + 1 / (k - 1)) * var)
+    return d.mean(), int((d > 0).sum()), float(2 * stats.t.sf(abs(t), k - 1))
+
+def frase_pareada(lider, que, dif, ganados, p, fmt):
+    """Veredicto de la comparación pareada entre el líder y el segundo."""
+    base = (f"{mayus(nombre(lider))} {que} en {ganados} de los {CV_FOLDS} pliegues, con una diferencia media de "
+            f"{dif:{fmt}}, y la prueba t pareada corregida da $p = {p:.2f}$")
+    if p < ALFA:
+        return base + f", por debajo de {ALFA}: la ventaja se considera real."
+    if ganados == CV_FOLDS:
+        return (base + f". La ventaja es consistente, pero con solo {CV_FOLDS} pliegues no alcanza a ser "
+                f"concluyente, así que ambos se consideran equivalentes.")
+    return base + ", así que ambos se consideran equivalentes."
+
+orden_c = sin_lazy.sort_values("Costo VC")
+c1, c2 = orden_c.iloc[0], orden_c.iloc[1]
+dif_c, gan_c, p_c = pareada(costos_pl[c2["Competidor"]][0.5] - costos_pl[c1["Competidor"]][0.5])
+empate_c = p_c >= ALFA
+lazy_c = cv_res.iloc[0]["Costo VC"]
+texto(f"En costo, que es el criterio del negocio, el menor promedio por pliegue (unos {n_pliegue} reclamos) lo "
+      f"tiene {nombre(c1['Competidor'])} ({c1['Costo VC']:.1f}), seguido {contraer('de', c2['Competidor'])} "
+      f"({c2['Costo VC']:.1f}). " + frase_pareada(c1["Competidor"], "cuesta menos", dif_c, gan_c, p_c, ".1f")
+      + f" Como referencia, el perezoso cuesta {lazy_c:.1f} por pliegue, porque deja pasar todos los fraudes.")
+
+orden_u = sin_lazy.sort_values(col_cu)
+u1, u2 = orden_u.iloc[0], orden_u.iloc[1]
+dif_u, gan_u_cv, p_u = pareada(costos_pl[u2["Competidor"]][UMBRAL_PROPIO]
+                               - costos_pl[u1["Competidor"]][UMBRAL_PROPIO])
+empate_u = p_u >= ALFA
+bajan = bool((sin_lazy[col_cu] < sin_lazy["Costo VC"]).all())
+texto(f"Con el umbral propio de {UMBRAL_PROPIO}, "
+      + ("los cuatro modelos abaratan su costo y " if bajan else "")
+      + f"el menor promedio lo tiene "
+      f"{nombre(u1['Competidor'])} ({u1[col_cu]:.1f} por pliegue), seguido {contraer('de', u2['Competidor'])} "
+      f"({u2[col_cu]:.1f}). " + frase_pareada(u1["Competidor"], "cuesta menos", dif_u, gan_u_cv, p_u, ".1f")
+      + " Este resultado sirve para contrastar el análisis de umbrales de la pregunta 6, que solo usa la prueba.")
+
+orden = sin_lazy.sort_values("F1 medio", ascending=False)
+p1, p2, ult = orden.iloc[0], orden.iloc[1], orden.iloc[-1]
+dif_f, gan_f, p_f = pareada(puntajes[p1["Competidor"]] - puntajes[p2["Competidor"]])
+empate_f1 = p_f >= ALFA
+_, gan_ult, p_ult = pareada(puntajes[p2["Competidor"]] - puntajes[ult["Competidor"]])
+texto(f"En F1, {nombre(p1['Competidor'])} ({p1['F1 medio']:.3f}) supera {contraer('a', p2['Competidor'])} "
+      f"({p2['F1 medio']:.3f}). " + frase_pareada(p1["Competidor"], "tiene mejor F1", dif_f, gan_f, p_f, ".3f")
+      + f" {mayus(nombre(ult['Competidor']))} queda último ({ult['F1 medio']:.3f}); frente "
+      f"{contraer('a', p2['Competidor'])} pierde en {gan_ult} de los {CV_FOLDS} pliegues ($p = {p_ult:.2f}$).")
+
+kern_sel = elecciones["Kernel"]
+c_sel = elecciones["C"].astype(float)
+igual_final = int(((kern_sel == nombre_kernel[KERNEL_SVM]) & np.isclose(c_sel, C_SVM)).sum())
+k_mayor = kern_sel.value_counts()
+texto(f"En la VC anidada, la búsqueda interna eligió el *kernel* {k_mayor.index[0]} en {k_mayor.iloc[0]} de los "
+      f"{CV_FOLDS} pliegues externos, con $C$ entre {c_sel.min():g} y {c_sel.max():g}. "
+      + (f"En los {CV_FOLDS} pliegues coincide con la elección principal ($C = {C_SVM:g}$), así que esa elección "
+         f"no depende de la partición. " if igual_final == CV_FOLDS else
+         (f"La combinación exacta de la elección principal (*kernel* {nombre_kernel[KERNEL_SVM]}, "
+          f"$C = {C_SVM:g}$) aparece en {igual_final} de ellos. " if igual_final > 0 else
+          f"Ningún pliegue repite exactamente la elección principal ($C = {C_SVM:g}$), pero todos quedan en "
+          f"la misma zona de regularización fuerte que la contiene. ")
+         + f"Que $C$ cambie de un pliegue a otro es coherente con el barrido de $C$, donde varios valores "
+           f"daban costos casi iguales. ")
+      + f"Lo importante es que el F1 de la SVM ({sin_lazy.set_index('Competidor').loc[nom_svm, 'F1 medio']:.3f}) "
+        f"ya descuenta ese ajuste, de modo que se compara en igualdad de condiciones con los demás modelos.")
+
+modelos_cv = sin_lazy.set_index("Competidor")
+inestable = modelos_cv["Desv. est."].idxmax()
+otros_sd = modelos_cv.drop(inestable)["Desv. est."]
+texto(f"La media no es lo único que importa: también cuenta cuánto varía el F1 de un pliegue a otro. "
+      f"{mayus(nombre(inestable))} es el modelo menos estable: su F1 va de "
+      f"{modelos_cv.loc[inestable, 'F1 mín.']:.3f} a {modelos_cv.loc[inestable, 'F1 máx.']:.3f} según el pliegue "
+      f"(desviación {modelos_cv.loc[inestable, 'Desv. est.']:.3f}). Los demás modelos tienen desviaciones entre "
+      f"{otros_sd.min():.3f} y {otros_sd.max():.3f}. Un modelo así puede rendir muy distinto según qué reclamos le "
+      f"toquen, de modo que su media es una estimación menos confiable.")
+```
+
+# Con sus costos, calcule el costo total 3·FN + 1·FP de cada competidor de la pregunta 5. ¿Qué modelo escoge el costo y cuál escogería la exactitud? 
+
+Hasta aquí todas las métricas tratan los errores como si costaran lo mismo, pero para la aseguradora no es así.
+Dejar pasar un fraude cuesta `{python} COSTO_FN` e investigar un reclamo legítimo cuesta `{python} COSTO_FP`,
+mientras que los aciertos no cuestan nada. Por eso el costo total de cada competidor se calcula como
+
+$$\text{Costo} = `{python} COSTO_FN` \cdot FN + `{python} COSTO_FP` \cdot FP.$$
+
+```{python}
+#| label: tbl-costos-unitarios
+#| tbl-cap: "Costos asignados a cada resultado de la clasificación."
+tabla(pd.DataFrame([("Falso negativo (fraude no detectado)", COSTO_FN),
+                    ("Falso positivo (reclamo legítimo investigado)", COSTO_FP),
+                    ("Verdadero positivo", 0), ("Verdadero negativo", 0)],
+                   columns=["Resultado", "Costo"]))
+```
+
+```{python}
+#| label: calculo-costos
+filas = []
+for n in modelos:
+    fp, fn, c = costo(y_test, preds[n])
+    filas.append({"Competidor": n, "FN": fn, "FP": fp, "Costo total": c,
+                  "Exactitud": accuracy_score(y_test, preds[n])})
+res_costos = pd.DataFrame(filas)
+```
+
+```{python}
+#| label: tbl-costos
+#| tbl-cap: "Costo total (3·FN + 1·FP) y exactitud de cada competidor en la prueba (umbral 0.5)."
+tabla(res_costos)
+```
+
+```{python}
+#| label: respuesta-p6
+por_costo = res_costos.sort_values(["Costo total", "Exactitud"], ascending=[True, False]).iloc[0]
+por_acc = res_costos.sort_values(["Exactitud", "Costo total"], ascending=[False, True]).iloc[0]
+segundo = res_costos.sort_values("Costo total").iloc[1]
+lz = res_costos.iloc[0]
+brecha_c = segundo["Costo total"] - por_costo["Costo total"]
+if por_costo["Competidor"] == por_acc["Competidor"]:
+    linea2 = (f"La exactitud escoge el mismo modelo ({por_acc['Exactitud']:.3f}), así que en este caso los dos "
+              f"criterios coinciden. Aun así, {nombre(segundo['Competidor'])} queda a solo {brecha_c} "
+              f"{'unidad' if brecha_c == 1 else 'unidades'} ({segundo['Costo total']}).")
+else:
+    linea2 = (f"La exactitud, en cambio, escogería {nombre(por_acc['Competidor'])} "
+              f"({por_acc['Exactitud']:.3f}), que cuesta {por_acc['Costo total']}. Ese modelo acierta más "
+              f"reclamos, pero se equivoca en los más caros.")
+texto(f"El costo escoge {nombre(por_costo['Competidor'])}, con el menor costo total ({por_costo['Costo total']} "
+      f"= {COSTO_FN}·{por_costo['FN']} + {COSTO_FP}·{por_costo['FP']}). La distancia con el segundo, "
+      f"{nombre(segundo['Competidor'])}, es de {brecha_c} {'unidad' if brecha_c == 1 else 'unidades'}. {linea2} "
+      f"El perezoso, pese a su exactitud de {lz['Exactitud']:.3f}, es el más caro ({lz['Costo total']}), porque "
+      f"deja pasar los {lz['FN']} fraudes, que son el error más costoso.")
+```
+
+La razón de fondo es que la exactitud cuenta igual un falso negativo que un falso positivo, aunque aquí el
+primero cuesta el triple. Un modelo que cambie tres falsos positivos por un falso negativo menos mejora su costo
+aunque su exactitud baje. Por eso, cuando los errores tienen consecuencias económicas distintas, conviene decidir
+por costo y no por exactitud. Ese mismo argumento justifica que el *kernel* y $C$ de la SVM se eligieran por
+costo. También plantea si el umbral de 0.5 es el adecuado.
+
+## El umbral propio y el umbral óptimo
+
+Los costos también indican qué umbral conviene usar. Si un modelo estima una probabilidad de fraude $P$, marcar
+el reclamo cuesta en promedio $(1-P)\cdot C_{FP}$, por el riesgo de que sea legítimo. No marcarlo cuesta
+$P \cdot C_{FN}$, por el riesgo de que sea fraude. Conviene marcarlo cuando lo segundo supera a lo primero, es
+decir, cuando
+
+$$P > u^* = \frac{C_{FP}}{C_{FP} + C_{FN}} = \frac{`{python} COSTO_FP`}{`{python} COSTO_FP + COSTO_FN`},$$
+
+lo que da $u^* =$ `{python} f"{COSTO_FP / (COSTO_FP + COSTO_FN):.2f}"`.
+
+Como dejar pasar un fraude cuesta más que investigar, el umbral óptimo queda por debajo de 0.5. El umbral propio
+de `{python} UMBRAL_PROPIO` está cerca de ese valor.
+
+```{python}
+#| label: tbl-costos-umbral
+#| tbl-cap: "Costo total en prueba de cada modelo con el umbral 0.5 y con el umbral propio."
+filas = []
+for n, m in list(modelos.items())[1:]:
+    fila = {"Competidor": n}
+    for u in (UMBRAL_DEFECTO, UMBRAL_PROPIO):
+        fp, fn, c = costo(y_test, clasificar(m, X_test, u))
+        fila[f"FN (u={u})"], fila[f"FP (u={u})"], fila[f"Costo (u={u})"] = fn, fp, c
+    filas.append(fila)
+costos_umbral = pd.DataFrame(filas)
+tabla(costos_umbral)
+```
+
+```{python}
+#| label: fig-costo-umbral
+#| fig-cap: "Costo total en prueba según el umbral de decisión (KNN, árbol, bosque y SVM)."
+#| fig-width: 6
+#| fig-height: 3.2
+u_teorico = COSTO_FP / (COSTO_FP + COSTO_FN)
+grilla = np.round(np.linspace(0, 0.99, 100), 2)
+fig, ax = plt.subplots()
+for (n, m), col in zip(list(modelos.items())[1:], (C_ROJO, C_VERDE, C_GRIS, C_MORADO)):
+    ax.plot(grilla, [costo(y_test, clasificar(m, X_test, u))[2] for u in grilla], color=col, label=n)
+ax.axhline(res_costos.iloc[0]["Costo total"], color=C_AZUL, ls="-.", lw=1, label="Perezoso")
+ax.axvline(u_teorico, color="black", ls="--", lw=1, label=f"u* teórico = {u_teorico:.2f}")
+ax.axvline(UMBRAL_PROPIO, color="black", ls=":", lw=1, label=f"u propio = {UMBRAL_PROPIO}")
+ax.set_xlabel("Umbral de decisión"); ax.set_ylabel("Costo total"); ax.legend(fontsize=7)
+plt.show()
+```
+
+```{python}
+#| label: interpretacion-umbral
+col_u = f"Costo (u={UMBRAL_PROPIO})"
+c_min_u = costos_umbral[col_u].min()
+gan_u = costos_umbral.loc[costos_umbral[col_u] == c_min_u, "Competidor"].tolist()
+mejor_u = costos_umbral.set_index("Competidor").loc[gan_u[0]]
+if len(gan_u) == 1:
+    quien_u = (f"el modelo más barato es {nombre(gan_u[0])}, con un costo de {c_min_u} frente a "
+               f"{mejor_u[f'Costo (u={UMBRAL_DEFECTO})']} con $u=0.5$")
+else:
+    quien_u = f"empatan como los más baratos {unir(nombre(n) for n in gan_u)}, con un costo de {c_min_u}"
+if por_costo["Competidor"] in gan_u:
+    matiz = (f"Con ambos umbrales {nombre(por_costo['Competidor'])} está entre los más baratos, así que la "
+             f"elección del modelo se mantiene. ")
+else:
+    matiz = (f"Esto matiza la respuesta anterior: con 0.5 ganaba {nombre(por_costo['Competidor'])}, pero con un "
+             f"umbral ajustado a los costos gana {unir(nombre(n) for n in gan_u)}. "
+             + (f"Ese modelo es además el de mayor AUC; un modelo que ordena bien los reclamos puede perder con "
+                f"0.5 y ganar cuando el umbral se ajusta. " if mej_auc in gan_u else ""))
+texto(f"Con el umbral propio, {quien_u}. Al bajar el umbral se marcan más reclamos: aparecen falsos positivos, "
+      f"que son baratos, y desaparecen falsos negativos, que son caros. {matiz}Estos costos deben tomarse con "
+      f"cautela, porque se calcularon sobre la misma prueba. El umbral teórico no tiene ese problema, ya que sale "
+      f"solo de los costos. La VC del entrenamiento con u = {UMBRAL_PROPIO} sirve de contraste: allí el menor "
+      f"costo medio lo tiene {nombre(u1['Competidor'])} ({u1[col_cu]:.1f} por pliegue)"
+      + f", frente a {u2[col_cu]:.1f} {contraer('de', u2['Competidor'])}, y gana en {gan_u_cv} de los {CV_FOLDS} "
+        f"pliegues ($p = {p_u:.2f}$)"
+      + (". La prueba y la VC coinciden en el ganador." if nombre(u1["Competidor"]) in [nombre(n) for n in gan_u]
+         else (f". La prueba favorece {contraer('a', u2['Competidor'])}, pero la VC no lo respalda: allí "
+               f"{nombre(u1['Competidor'])} es igual o mejor, así que la ventaja que muestra la prueba no es "
+               f"firme." if empate_u and nombre(u2["Competidor"]) in [nombre(n) for n in gan_u]
+               else ". La prueba y la VC no coinciden en el ganador, y la VC es la estimación más confiable.")))
+```
+
+### Sensibilidad del bosque al umbral
+
+Para ver ese efecto con más detalle, se tomó el bosque y se movió el umbral entre 0.2 y 0.6, siempre con la regla
+$P > u$. El modelo no cambia; lo que cambia es la política de decisión.
+
+```{python}
+#| label: tbl-umbrales
+#| tbl-cap: "Sensibilidad del bosque aleatorio al umbral de decisión (prueba, regla P > u)."
+p_bosque_test = proba1(bosque, X_test)
+filas = []
+for u in sorted(set(UMBRALES_EXTRA + [UMBRAL_PROPIO, UMBRAL_DEFECTO])):
+    yp = (p_bosque_test > u).astype(int)
+    r_u = metricas(y_test, yp)
+    fp, fn, c = costo(y_test, yp)
+    marca = " (propio)" if u == UMBRAL_PROPIO else (" (defecto)" if u == UMBRAL_DEFECTO else "")
+    filas.append({"Umbral": f"{u:.2f}{marca}", "Reclamos marcados": int(yp.sum()),
+                  "Precisión": r_u["Precisión"], "Recall": r_u["Recall"], "F1": r_u["F1"], "Costo": c})
+sens = pd.DataFrame(filas)
+tabla(sens)
+```
+
+```{python}
+#| label: interpretacion-umbrales
+fila_p = sens[sens["Umbral"].str.contains("propio")].iloc[0]
+fila_d = sens[sens["Umbral"].str.contains("defecto")].iloc[0]
+texto(f"Al pasar de $u=0.5$ a $u={UMBRAL_PROPIO}$, el bosque marca {fila_p['Reclamos marcados']} reclamos en lugar "
+      f"de {fila_d['Reclamos marcados']}. El *recall* sube de {fila_d['Recall']:.3f} a {fila_p['Recall']:.3f}, la "
+      f"precisión pasa de {fila_d['Precisión']:.3f} a {fila_p['Precisión']:.3f} y el costo baja de "
+      f"{fila_d['Costo']} a {fila_p['Costo']}. Como un fraude no detectado cuesta el triple que una investigación, "
+      f"lo que se gana en *recall* compensa lo que se pierde en precisión.")
+```
+
+```{python}
+#| label: fig-prob-bosque
+#| fig-cap: "Distribución de la probabilidad de fraude estimada por el bosque en la prueba."
+#| fig-width: 6
+#| fig-height: 3.2
+p_r9899 = float(proba1(bosque, df.loc[df[COL_ID] == RECLAMO_CONSULTA, VARIABLES].to_numpy())[0])
+fig, ax = plt.subplots()
+bins = np.linspace(0, 1, 21)
+ax.hist(p_bosque_test[y_test == 0], bins=bins, color=C_AZUL, alpha=0.65, label="Real: sin fraude")
+ax.hist(p_bosque_test[y_test == 1], bins=bins, color=C_ROJO, alpha=0.65, label="Real: fraude")
+ax.axvline(UMBRAL_DEFECTO, color="black", ls="-", lw=1, label="Umbral u = 0.5")
+ax.axvline(UMBRAL_PROPIO, color="black", ls="--", label=f"Umbral propio u = {UMBRAL_PROPIO}")
+ax.axvline(p_r9899, color=C_VERDE, ls="-", lw=2, label=f"{RECLAMO_CONSULTA} (P = {p_r9899:.2f})")
+ax.set_xlabel("Probabilidad estimada de fraude"); ax.set_ylabel("Número de reclamos"); ax.legend(fontsize=8)
+plt.show()
+```
+
+El histograma muestra el mismo efecto. Todo lo que queda a la derecha de un umbral se marca como fraude. Por eso
+las barras azules a la derecha son falsos positivos y las rojas a la izquierda son falsos negativos. Al bajar el
+umbral de 0.5 a `{python} UMBRAL_PROPIO`, las barras rojas entre las dos líneas pasan a detectarse, a cambio de
+marcar también algunas azules. La línea verde señala el reclamo `{python} RECLAMO_CONSULTA`, objeto de la última
+pregunta.
+
+# Para el reclamo asignado R9899, reporte la probabilidad de fraude según el KNN escalado, el árbol, el bosque y la SVM (cuatro decimales) y la clase de cada uno con umbral 0.5. 
+
+Para cerrar, se revisó el reclamo asignado con los cinco competidores, incluidos el perezoso y la SVM.
+
+```{python}
+#| label: reclamo
+pos = df.index[df[COL_ID].astype(str).eq(str(RECLAMO_CONSULTA))]
+assert len(pos) > 0, f"El reclamo {RECLAMO_CONSULTA} no existe en la base."
+i_cli = int(pos[0])
+en_prueba = i_cli in set(idx_test.tolist())
+x_cli = X[i_cli].reshape(1, -1)
+print(df.loc[i_cli, [COL_ID] + VARIABLES + [COL_OBJETIVO]].to_string())
+print("Pertenece a la prueba:", en_prueba)
+
+modelos_r = {"Perezoso": perezoso, f"KNN escalado (k={K_PRINCIPAL})": knn, f"Árbol (prof. {PROFUNDIDAD_ARBOL})": arbol,
+             f"Bosque ({N_ARBOLES_BOSQUE} árboles)": bosque, nom_svm: svm}
+filas = []
+for n, m in modelos_r.items():
+    p = float(proba1(m, x_cli)[0])
+    filas.append({"Modelo": n, "P(fraude)": p, "Clase (P > 0.5)": int(p > UMBRAL_DEFECTO),
+                  "Costo en prueba": costo(y_test, preds[n])[2],
+                  "F1 en prueba": res.set_index("Competidor").loc[n, "F1"]})
+res_cli = pd.DataFrame(filas)
+```
+
+```{python}
+#| label: tbl-reclamo
+#| tbl-cap: "Probabilidad de fraude del reclamo asignado y clase con umbral 0.5."
+d = res_cli.copy()
+d["P(fraude)"] = d["P(fraude)"].map(lambda v: f"{v:.4f}")
+tabla(d)
+```
+
+```{python}
+#| label: respuesta-p7
+r = res_cli.set_index("Modelo")
+nz, nk, na, nb, ns = list(modelos_r)
+txt_clase = lambda c: "fraude (1)" if c == 1 else "sin fraude (0)"
+
+def lectura(n):
+    """Probabilidad, clase y por qué, para un modelo."""
+    p = r.loc[n, "P(fraude)"]
+    return (f"{p:.4f} (clase {txt_clase(r.loc[n, 'Clase (P > 0.5)'])}, porque "
+            f"{'supera' if p > UMBRAL_DEFECTO else 'no supera'} 0.5)")
+
+confiable = res_cli.sort_values(["Costo en prueba", "F1 en prueba"], ascending=[True, False]).iloc[0]
+otros = []
+for n in modelos_r:
+    if n == confiable["Modelo"]:
+        continue
+    p = r.loc[n, "P(fraude)"]
+    if n == nz:
+        otros.append(f"El perezoso no mira el reclamo: siempre asigna {p:.4f} y deja pasar todos los fraudes "
+                     f"(costo {r.loc[n, 'Costo en prueba']}).")
+    elif n == na:
+        otros.append(f"El árbol le asigna la probabilidad gruesa de toda una hoja ({p:.4f}).")
+    elif abs(p - UMBRAL_DEFECTO) < 0.05:
+        otros.append(f"{mayus(nombre(n))} queda prácticamente en la frontera ({p:.4f}), sin decidir realmente.")
+    else:
+        otros.append(f"{mayus(nombre(n))} tiene un costo mayor en prueba ({r.loc[n, 'Costo en prueba']}).")
+reserva_svm = (" Su punto débil es que resultó el modelo menos estable entre pliegues de VC, así que su ventaja "
+               "es menos segura de lo que sugiere la prueba."
+               if confiable["Modelo"] == nom_svm and inestable == nom_svm else "")
+texto(f"Para el reclamo {RECLAMO_CONSULTA}, el perezoso estima una probabilidad de fraude de {lectura(nz)}. El KNN "
+      f"estima {lectura(nk)}. El árbol estima {lectura(na)}. El bosque estima {lectura(nb)}. La SVM estima "
+      f"{lectura(ns)}.\n\n"
+      f"De los cinco, el más confiable es {nombre(confiable['Modelo'])}: en la prueba tiene el menor costo "
+      f"({confiable['Costo en prueba']}) y un F1 de {confiable['F1 en prueba']:.3f}.{reserva_svm} Los demás son "
+      f"menos convincentes. " + " ".join(otros) + " Esta elección usa la misma prueba, así que por sí sola no "
+      f"es una validación independiente. "
+      + (f"La VC del entrenamiento la respalda: allí {nombre(c1['Competidor'])} también tiene el menor costo "
+         f"medio ({c1['Costo VC']:.1f} por pliegue)"
+         + (f", aunque prácticamente {'empatada' if nombre(c1['Competidor']).startswith('la ') else 'empatado'} con {nombre(c2['Competidor'])} ({c2['Costo VC']:.1f})."
+            if empate_c else ".")
+         if c1["Competidor"] == confiable["Modelo"] else
+         f"La VC del entrenamiento no la confirma: allí el menor costo medio lo tiene {nombre(c1['Competidor'])} "
+         f"({c1['Costo VC']:.1f} por pliegue)."))
+```
+
+```{python}
+#| label: explicacion-p7
+pb = r.loc[nb, "P(fraude)"]
+marcan = [nombre(n) for n in modelos_r if r.loc[n, "P(fraude)"] > UMBRAL_PROPIO]
+real = int(df.loc[i_cli, COL_OBJETIVO])
+aciertan = [nombre(n) for n in modelos_r if r.loc[n, "Clase (P > 0.5)"] == real]
+fallan = [nombre(n) for n in modelos_r if r.loc[n, "Clase (P > 0.5)"] != real]
+
+txt = (f"Que las probabilidades sean tan distintas se explica por cómo las construye cada modelo. El perezoso "
+       f"no mira las variables: siempre asigna probabilidad 0 al fraude. En el KNN "
+       f"es la fracción de los {K_PRINCIPAL} vecinos que son fraude, así que solo toma múltiplos de "
+       f"1/{K_PRINCIPAL}. En el árbol es la proporción de fraudes de la hoja donde cae el reclamo. Con "
+       f"profundidad {PROFUNDIDAD_ARBOL}, esa hoja mezcla casos muy distintos, como se anticipó en la pregunta 3. "
+       f"En el bosque es el promedio de {N_ARBOLES_BOSQUE} árboles, de modo que un valor cercano a 0.5 indica que "
+       f"los árboles están divididos. En la SVM es la distancia con signo a la frontera, convertida en "
+       f"probabilidad por la sigmoide de Platt; por eso varía de forma continua. ")
+if abs(pb - UMBRAL_DEFECTO) < 1e-9:
+    txt += (f"El caso del bosque muestra por qué importa la regla del enunciado. Su probabilidad es exactamente "
+            f"{pb:.4f}, así que con $P > 0.5$ el reclamo queda como sin fraude; con $P \\geq 0.5$ habría pasado "
+            f"a fraude. ")
+txt += (f"Con el umbral propio ($u={UMBRAL_PROPIO}$) lo marcarían como fraude "
+        + (unir(marcan) if marcan else "ninguno de los cinco") + ", lo que es coherente con los costos. ")
+txt += (f"Como {RECLAMO_CONSULTA} está en la prueba, se conoce su etiqueta real: es {txt_clase(real)}. Con "
+        f"umbral 0.5 "
+        + (f"acierta{'n' if len(aciertan) > 1 else ''} {unir(aciertan)}" if aciertan else "ningún modelo acierta")
+        + (f", mientras que falla{'n' if len(fallan) > 1 else ''} {unir(fallan)}." if fallan else "."))
+texto(txt)
+```
+
+# Conclusiones {.unnumbered}
+
+```{python}
+#| label: tbl-resumen
+#| tbl-cap: "Resumen de los cinco competidores. Todas las métricas son de la prueba, salvo F1 VC y Costo VC (validación cruzada de 5 pliegues dentro del entrenamiento; la SVM, anidada). Costo VC es por pliegue."
+filas = []
+for n, m in modelos.items():
+    met = metricas(y_test, preds[n])
+    filas.append({"Competidor": n, "Exact.": met["Exactitud"], "Prec.": met["Precisión"],
+                  "Recall": met["Recall"], "F1": met["F1"], "AUC": auc[n],
+                  "F1 VC": cv_res.set_index("Competidor").loc[n, "F1 medio"],
+                  "Costo VC": cv_res.set_index("Competidor").loc[n, "Costo VC"],
+                  "Costo 0.5": costo(y_test, preds[n])[2],
+                  f"Costo {UMBRAL_PROPIO}": costo(y_test, clasificar(m, X_test, UMBRAL_PROPIO))[2]})
+resumen = pd.DataFrame(filas)
+tabla(resumen.assign(Competidor=resumen["Competidor"].str.replace(r" escalado| \(.*\)$| lineal| RBF", "", regex=True),
+                     **{"Costo VC": resumen["Costo VC"].map(lambda v: f"{v:.1f}")}))
+```
+
+```{python}
+#| label: conclusiones
+def ganadores(col):
+    """Competidores con el menor valor de una columna de costo del resumen."""
+    minimo = resumen[col].min()
+    return [nombre(n) for n in resumen.loc[resumen[col] == minimo, "Competidor"]], minimo
+
+g05, c05 = ganadores("Costo 0.5")
+g03, c03 = ganadores(f"Costo {UMBRAL_PROPIO}")
+par0 = (f"La pregunta del parcial era qué competidor detecta mejor los fraudes al menor costo. Con umbral 0.5, el "
+        f"menor costo lo {'tiene' if len(g05) == 1 else 'comparten'} {unir(g05)} ({c05}). Con el umbral propio "
+        f"de {UMBRAL_PROPIO}, lo {'tiene' if len(g03) == 1 else 'comparten'} {unir(g03)} ({c03}). En la VC "
+        f"del entrenamiento, el menor costo medio lo tiene {nombre(c1['Competidor'])} ({c1['Costo VC']:.1f} por "
+        f"pliegue)"
+        + (f", prácticamente {empatado(c1['Competidor'])} con {nombre(c2['Competidor'])} ({c2['Costo VC']:.1f})."
+           if empate_c
+           else f", por delante {contraer('de', c2['Competidor'])} ({c2['Costo VC']:.1f}).")
+        + f" Con el umbral propio, la VC da el menor costo a {nombre(u1['Competidor'])} ({u1[col_cu]:.1f})"
+        + (f", por delante {contraer('de', u2['Competidor'])} ({u2[col_cu]:.1f}) en todos los pliegues, aunque la "
+           f"diferencia no es concluyente ($p = {p_u:.2f}$)." if empate_u and gan_u_cv == CV_FOLDS
+           else f", prácticamente {empatado(u1['Competidor'])} con {nombre(u2['Competidor'])} ({u2[col_cu]:.1f})."
+           if empate_u else f", por delante {contraer('de', u2['Competidor'])} ({u2[col_cu]:.1f}).")
+        + f" En F1, {nombre(p1['Competidor'])} y {nombre(p2['Competidor'])} "
+        + ("resultan prácticamente equivalentes." if empate_f1 else "mantienen ese orden.")
+        + f" La prueba tiene solo {n_test} reclamos, así que unas pocas predicciones cambian el orden; por eso "
+          f"pesa más la VC, en la que la SVM se evaluó con VC anidada para descontar su ajuste de *kernel* y $C$.")
+
+par1 = (f"La exactitud, sola, engaña. El perezoso acierta el {100 * lazy['Exactitud']:.1f} % de los reclamos de "
+        f"prueba sin detectar un solo fraude, y el mejor modelo lo supera por apenas "
+        f"{(mejor_acc['Exactitud'] - lazy['Exactitud']) * 100:.1f} puntos. La diferencia real está en el "
+        f"*recall*, el F1 y el costo. Algo parecido ocurre con el sobreajuste. El KNN con $k=1$ logra "
+        f"{a1_tr:.3f} en entrenamiento y cae a {a1_te:.3f} en prueba, mientras que con $k={K_PRINCIPAL}$ la "
+        f"brecha es menor ({a7_tr:.3f} frente a {a7_te:.3f}).")
+
+peor = res.iloc[1:].sort_values("F1").iloc[0]
+peor_auc = min({n: a for n, a in auc.items() if n != "Perezoso"}.items(), key=lambda kv: kv[1])
+par2 = (f"El árbol de profundidad {PROFUNDIDAD_ARBOL} es el más fácil de interpretar. Su primera pregunta "
+        f"(`{var_raiz} <= {umbral_raiz:.2f}`, con Gini de raíz {gini_raiz:.4f}) resume qué distingue a los "
+        f"fraudes. ")
+cv_ix = cv_res.iloc[1:].set_index("Competidor")
+nom_arbol = next(n for n in modelos if n.startswith("Árbol"))
+peor_f1_cv, peor_auc_cv = cv_ix["F1 medio"].idxmin(), cv_ix["AUC"].idxmin()
+if peor_f1_cv == nom_arbol and peor_auc_cv == nom_arbol:
+    par2 += (f"También es el más débil: en la VC tiene el peor F1 ({cv_ix.loc[nom_arbol, 'F1 medio']:.3f}) y el "
+             f"peor AUC ({cv_ix.loc[nom_arbol, 'AUC']:.3f}). ")
+elif peor_auc_cv == nom_arbol:
+    par2 += (f"El precio de esa simplicidad es que, en la VC, tiene el peor AUC "
+             f"({cv_ix.loc[nom_arbol, 'AUC']:.3f}): con a lo sumo cuatro hojas solo produce unas pocas "
+             f"probabilidades distintas y ordena mal los reclamos por riesgo. En F1, en cambio, el último en la VC es "
+             f"{nombre(peor_f1_cv)}, con {cv_ix.loc[peor_f1_cv, 'F1 medio']:.3f}"
+             + (f", aunque en la prueba lo es el árbol ({peor['F1']:.3f}); la diferencia muestra otra vez cuánto "
+                f"puede cambiar el orden con una sola partición. " if peor["Competidor"] == nom_arbol else ". "))
+elif peor_f1_cv == nom_arbol:
+    par2 += f"En la VC tiene el peor F1 ({cv_ix.loc[nom_arbol, 'F1 medio']:.3f}). "
+par2 += (f"El bosque ofrece el OOB como estimación de generalización ({oob:.3f}), algo "
+         f"{'más alta' if oob > acc_bosque_test else 'más baja'} que su exactitud en prueba "
+         f"({acc_bosque_test:.3f}). Es probable que la diferencia se deba a la distinta proporción de fraude "
+         f"entre los dos conjuntos.")
+
+par3 = (f"Para la aseguradora, el umbral debe fijarse según los costos. Con el umbral propio de {UMBRAL_PROPIO}, "
+        f"cercano al óptimo teórico de {u_teorico:.2f}, el menor costo baja a {c03}, por debajo de los "
+        f"{c05} del mejor modelo con 0.5. En la VC ocurre lo mismo: el menor costo medio pasa de "
+        f"{c1['Costo VC']:.1f} con 0.5 a {u1[col_cu]:.1f} con {UMBRAL_PROPIO}. ")
+if real == 1 and r.loc[nb, "Clase (P > 0.5)"] == 0 and pb > UMBRAL_PROPIO:
+    par3 += (f"El reclamo {RECLAMO_CONSULTA} lo ilustra: es un fraude real que el bosque, con {pb:.4f}, deja "
+             f"pasar con 0.5, pero que detectaría con un umbral ajustado a los costos.")
+
+fs_cv = cv_res.set_index("Competidor").loc[nom_svm]
+c_svm = resumen.set_index("Competidor").loc[nom_svm]
+if p1["Competidor"] == nom_svm:
+    pos_cv = (f", prácticamente igual al {p2['F1 medio']:.3f} {contraer('de', p2['Competidor'])}" if empate_f1
+              else ", el más alto de los cinco competidores")
+else:
+    pos_cv = f", frente a {p1['F1 medio']:.3f} {contraer('de', p1['Competidor'])}"
+par4 = (f"La SVM muestra que el *kernel* no es una solución universal. Los datos sugieren que el riesgo de fraude "
+        f"cambia en una sola dirección dentro de cada variable"
+        + ("" if monto_mono else ", aunque en `monto` con altibajos")
+        + f", y la VC eligió el *kernel* {nombre_kernel[KERNEL_SVM]}. El valor "
+        f"elegido fue $C = {C_SVM:g}$, con {n_sv} vectores de soporte ({100 * n_sv / n_train:.1f} % del "
+        f"entrenamiento). La SVM logra un F1 de {fila_svm['F1']:.3f} en prueba y de {fs_cv['F1 medio']:.3f} en "
+        f"VC{pos_cv}. Su costo pasa de {int(c_svm['Costo 0.5'])} con 0.5 a "
+        f"{int(c_svm[f'Costo {UMBRAL_PROPIO}'])} con el "
+        f"umbral propio."
+        + (f" Sin embargo, es el modelo menos estable entre pliegues (desviación de F1 "
+           f"{fs_cv['Desv. est.']:.3f}), así que su ventaja es menos confiable de lo que sugiere la media."
+           if inestable == nom_svm else ""))
+costo_test_u1 = int(resumen.set_index("Competidor").loc[u1["Competidor"], f"Costo {UMBRAL_PROPIO}"])
+ahorro_vc = cv_res.set_index("Competidor").loc[u1["Competidor"], "Costo VC"] - u1[col_cu]
+par5 = (f"En síntesis, la respuesta a la pregunta del parcial es usar {nombre(u1['Competidor'])} con el umbral "
+        f"propio de {UMBRAL_PROPIO}. Es el de menor costo en la VC con ese umbral ({u1[col_cu]:.1f} por pliegue)"
+        + (f" y gana en los {CV_FOLDS} pliegues" if gan_u_cv == CV_FOLDS else "")
+        + f". Además, bajar su umbral de 0.5 a {UMBRAL_PROPIO} le ahorra {ahorro_vc:.1f} por pliegue. ")
+if empate_u:
+    par5 += (f"Como su ventaja sobre {nombre(u2['Competidor'])} no es concluyente"
+             + (f" y en la prueba {nombre(u2['Competidor'])} cuesta menos ({c03} frente a {costo_test_u1})"
+                if nombre(u2["Competidor"]) in g03 else "")
+             + f", {nombre(u2['Competidor'])} es una alternativa razonable. ")
+if ahorro_vc > dif_u:
+    par5 += (f"En la VC, ajustar el umbral ahorra más ({ahorro_vc:.1f} por pliegue) que escoger entre los dos "
+             f"mejores modelos ({dif_u:.1f}), así que lo decisivo es fijar el umbral según los costos y no dejarlo en "
+             f"0.5.")
+texto("\n\n".join([par0, par1, par2, par3, par4, par5]))
+```

@@ -1,0 +1,627 @@
+---
+title: "Máquinas de soporte vectorial (SVM)"
+subtitle: "Laboratorio introductorio · Machine Learning · Corte 2 · UTB 2026-II"
+author: "Código T00068765"
+date: "2026-10-23"
+lang: es
+jupyter: python3
+format:
+  pdf:
+    toc: true
+    toc-title: "Tabla de contenidos"
+    number-sections: true
+    colorlinks: true
+    geometry: margin=2.5cm
+    tbl-cap-location: top
+    fig-cap-location: bottom
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+::: {.callout-note title="Lo que hacemos hoy"}
+Detección de **fraude en transacciones con tarjeta**: 500 operaciones con su monto y su hora, y si resultaron fraudulentas.
+El recorrido de siempre ---leer, explorar, partir, escalar, entrenar, medir, dibujar--- más lo propio de SVM: **el margen**, los **vectores de soporte** y el **kernel**, que es lo que permite separar cuando ninguna recta puede.
+La base es `transacciones_curso.csv` y debe estar en la misma carpeta que este documento.
+:::
+
+```{python}
+ARCHIVO      = "transacciones_curso.csv"
+MI_SEMILLA   = 65        # <<< los dos últimos dígitos de su código (T00068765)
+PROP_TRAIN   = 0.75
+C_CANDIDATOS = [0.01, 0.1, 1, 10, 100]
+```
+
+```{python}
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
+from IPython.display import Markdown, display
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+from sklearn.metrics import (confusion_matrix, accuracy_score,
+                             precision_score, recall_score, f1_score)
+
+plt.rcParams.update({"figure.dpi": 140, "font.size": 9,
+                     "axes.spines.top": False, "axes.spines.right": False})
+ROJO, VERDE, AZUL, NARANJA, MORADO, GRIS = ("#D81B60", "#009E73", "#0072B2",
+                                            "#E69F00", "#8E44AD", "#999999")
+
+def tabla(df, decimales=3):
+    d = df.copy()
+    for c in d.columns:
+        if pd.api.types.is_float_dtype(d[c]):
+            d[c] = d[c].map(lambda v: f"{v:.{decimales}f}")
+    cab = "| " + " | ".join(str(c) for c in d.columns) + " |"
+    sep = "|" + "|".join([":--:"] * len(d.columns)) + "|"
+    fil = ["| " + " | ".join(str(v) for v in r) + " |" for r in d.values]
+    return Markdown("\n".join([cab, sep] + fil))
+
+def texto(md):
+    display(Markdown(md))
+
+def etiquetar(ax, barras, fmt="{:.3f}", dy=0.012, tam=7):
+    for b in barras:
+        ax.text(b.get_x() + b.get_width()/2, b.get_height() + dy,
+                fmt.format(b.get_height()), ha="center", fontsize=tam)
+```
+
+# Leer la base
+
+```{python}
+datos = pd.read_csv(ARCHIVO, sep=";", decimal=",")
+datos.head()
+```
+
+```{python}
+datos["log_monto"] = np.log10(datos["monto"])
+V, OBJ = ["log_monto", "hora"], "fraude"
+```
+
+```{python}
+#| echo: false
+#| label: tbl-descriptivos
+#| tbl-cap: "Comprobación de la lectura y descriptivos."
+nombres = {"monto": "monto (miles)", "log_monto": "log10 del monto",
+           "hora": "hora del día"}
+desc = datos[["monto", "log_monto", "hora"]].describe().T
+desc.insert(0, "tipo", datos[["monto", "log_monto", "hora"]].dtypes.astype(str))
+desc.insert(0, "variable", [nombres[v] for v in desc.index])
+tabla(desc[["variable", "tipo", "count", "mean", "std", "min", "50%", "max"]]
+      .rename(columns={"50%": "50 %"}), decimales=2)
+```
+
+```{python}
+#| echo: false
+n, tasa_fraude = len(datos), datos[OBJ].mean()
+texto(f"Se leyeron **{n} transacciones**. El **{100*tasa_fraude:.1f} %** resultó "
+      f"fraudulenta, así que la **tasa base** es **{max(tasa_fraude, 1 - tasa_fraude):.3f}**.\n\n"
+      f"El monto va de **{datos['monto'].min():,.1f}** a **{datos['monto'].max():,.1f}** "
+      f"miles de pesos: tres órdenes de magnitud. Por eso trabajamos con su **logaritmo**, "
+      f"que reparte mejor los valores y evita que unas pocas transacciones gigantes "
+      f"dominen las distancias.")
+```
+
+# Explorar: por qué este problema es distinto
+
+```{python}
+#| echo: false
+#| label: fig-explorar
+#| fig-cap: "Panel (a): transacciones según monto (en log) y hora. Panel (b): proporción de fraude por tramo de monto."
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 3.6))
+for clase, color, nombre in [(0, AZUL, "legítima"), (1, ROJO, "fraude")]:
+    s = datos[datos[OBJ] == clase]
+    ax1.scatter(s["log_monto"], s["hora"], s=10, c=color, alpha=0.7,
+                edgecolors="white", linewidths=0.3, label=nombre)
+ax1.set(xlabel="log10 del monto", ylabel="hora del día", title="(a) las transacciones")
+ax1.title.set_size(8); ax1.title.set_horizontalalignment("left"); ax1.title.set_x(0)
+ax1.legend(frameon=False, fontsize=7, loc="upper left")
+ax1.grid(alpha=0.2)
+
+tramos = pd.qcut(datos["monto"], 6)
+prop = datos.groupby(tramos, observed=True)[OBJ].mean()
+etiquetas = [f"{iv.left:.0f}-{iv.right:.0f}" for iv in prop.index]
+etiquetas[0] = f"{datos['monto'].min():.0f}-{prop.index[0].right:.0f}"
+barras = ax2.bar(etiquetas, prop.values, color=MORADO, alpha=0.85)
+etiquetar(ax2, barras, fmt="{:.2f}", dy=0.02, tam=6)
+ax2.axhline(tasa_fraude, color=ROJO, ls=":", lw=1.2)
+ax2.set(xlabel="tramo de monto (miles)", ylabel="proporción de fraude",
+        ylim=(0, 1.05), title="(b) fraude por tramo de monto")
+ax2.title.set_size(8); ax2.title.set_horizontalalignment("left"); ax2.title.set_x(0)
+ax2.tick_params(axis="x", labelsize=6, rotation=30)
+ax2.grid(axis="y", alpha=0.2)
+plt.tight_layout(); plt.show()
+```
+
+::: {.callout-important appearance="simple" icon=false}
+**Mire el panel (b) antes de seguir.** El fraude no crece con el monto: se concentra en **los dos extremos**, los montos muy pequeños y los muy grandes, y casi desaparece en el medio. Sospechoso es lo **inusual**.
+Eso tiene una consecuencia geométrica: en el panel (a) los rojos están a izquierda y derecha, y los azules en el centro. **Ninguna línea recta puede separar eso.** Guarde esta idea: la vamos a comprobar con números.
+:::
+
+# Partir y escalar
+
+```{python}
+# (1) DETERMINISTA (profesor): ordenar por id y cortar.
+d = datos.sort_values("id_transaccion").reset_index(drop=True)
+corte = int(np.floor(PROP_TRAIN * len(d)))
+Xtr_d, ytr_d = d.loc[:corte-1, V].values, d.loc[:corte-1, OBJ].values
+Xte_d, yte_d = d.loc[corte:, V].values,   d.loc[corte:, OBJ].values
+
+# (2) ALEATORIA (estudiante).
+Xtr_a, Xte_a, ytr_a, yte_a = train_test_split(
+    datos[V].values, datos[OBJ].values,
+    test_size=1 - PROP_TRAIN, random_state=MI_SEMILLA)
+
+esc_d = StandardScaler().fit(Xtr_d)       # fit SOLO con entrenamiento
+esc_a = StandardScaler().fit(Xtr_a)
+Xtr_ds, Xte_ds = esc_d.transform(Xtr_d), esc_d.transform(Xte_d)
+Xtr_as, Xte_as = esc_a.transform(Xtr_a), esc_a.transform(Xte_a)
+```
+
+::: {.callout-important appearance="simple" icon=false}
+**SVM mide distancias al hiperplano, así que exige escalado**, igual que K-NN y al contrario de los árboles.
+:::
+
+# El experimento central: ¿recta o kernel?
+
+```{python}
+lineal = SVC(kernel="linear", C=1).fit(Xtr_ds, ytr_d)
+rbf    = SVC(kernel="rbf",    C=1).fit(Xtr_ds, ytr_d)
+
+base_te = max(yte_d.mean(), 1 - yte_d.mean())
+comparacion = pd.DataFrame([
+    {"modelo": "SVM lineal", "vectores de soporte": int(lineal.n_support_.sum()),
+     "exactitud (prueba)": lineal.score(Xte_ds, yte_d), "tasa base": base_te},
+    {"modelo": "SVM con kernel RBF", "vectores de soporte": int(rbf.n_support_.sum()),
+     "exactitud (prueba)": rbf.score(Xte_ds, yte_d), "tasa base": base_te}])
+```
+
+```{python}
+#| echo: false
+#| label: tbl-comparacion
+#| tbl-cap: "El mismo algoritmo con dos geometrías: frontera recta contra kernel RBF."
+tabla(comparacion)
+```
+
+```{python}
+#| echo: false
+#| label: fig-zonas
+#| fig-cap: "Zonas de decisión. Panel (a): kernel lineal, una sola frontera recta. Panel (b): kernel RBF, dos fronteras."
+def zonas(ax, modelo, X, y, titulo, soporte=False):
+    x0 = np.linspace(X[:, 0].min() - 0.3, X[:, 0].max() + 0.3, 400)
+    x1 = np.linspace(X[:, 1].min() - 0.3, X[:, 1].max() + 0.3, 400)
+    g0, g1 = np.meshgrid(x0, x1)
+    z = modelo.predict(np.c_[g0.ravel(), g1.ravel()]).reshape(g0.shape)
+    ax.contourf(g0, g1, z, levels=[-0.5, 0.5, 1.5],
+                cmap=ListedColormap([AZUL, ROJO]), alpha=0.25)
+    ax.scatter(X[:, 0], X[:, 1], s=7, c=np.where(y == 1, ROJO, AZUL),
+               edgecolors="white", linewidths=0.3)
+    if soporte:
+        sv = modelo.support_vectors_
+        ax.scatter(sv[:, 0], sv[:, 1], s=40, facecolors="none",
+                   edgecolors="black", linewidths=0.8)
+    ax.set(xlabel="log del monto (escalado)", ylabel="hora (escalada)")
+    ax.set_title(titulo, fontsize=8, loc="left")
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 3.4))
+zonas(ax1, lineal, Xtr_ds, ytr_d, f"(a) kernel lineal · prueba {lineal.score(Xte_ds, yte_d):.3f}")
+zonas(ax2, rbf,    Xtr_ds, ytr_d, f"(b) kernel RBF · prueba {rbf.score(Xte_ds, yte_d):.3f}")
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| echo: false
+acc_lin, acc_rbf = lineal.score(Xte_ds, yte_d), rbf.score(Xte_ds, yte_d)
+texto(f"Aquí está el resultado del día. El kernel **lineal** alcanza **{acc_lin:.3f}**, "
+      f"que iguala exactamente la tasa base de **{base_te:.3f}**: es decir, **no aprendió "
+      f"nada útil**, se limita a predecir la clase mayoritaria. Y no es culpa del algoritmo "
+      f"sino de la **geometría**: una recta no puede dejar el centro de un lado y los dos "
+      f"extremos del otro.\n\n"
+      f"El mismo SVM con kernel **RBF** llega a **{acc_rbf:.3f}**, una mejora de "
+      f"**{acc_rbf - acc_lin:+.3f}**. No cambiamos de modelo: **cambiamos de geometría**. "
+      f"Eso es el truco del kernel.")
+```
+
+# Elegir $C$ con el kernel que funciona
+
+```{python}
+barrido = pd.DataFrame([
+    {"C": c,
+     "entrenamiento": SVC(kernel="rbf", C=c).fit(Xtr_ds, ytr_d).score(Xtr_ds, ytr_d),
+     "prueba":        SVC(kernel="rbf", C=c).fit(Xtr_ds, ytr_d).score(Xte_ds, yte_d),
+     "vectores de soporte": int(SVC(kernel="rbf", C=c).fit(Xtr_ds, ytr_d).n_support_.sum())}
+    for c in C_CANDIDATOS])
+barrido["brecha"] = barrido["entrenamiento"] - barrido["prueba"]
+
+C_MEJOR = float(barrido.loc[barrido["prueba"].idxmax(), "C"])
+
+modelo_d = SVC(kernel="rbf", C=C_MEJOR).fit(Xtr_ds, ytr_d)
+modelo_a = SVC(kernel="rbf", C=C_MEJOR).fit(Xtr_as, ytr_a)
+```
+
+```{python}
+#| echo: false
+#| label: tbl-barrido
+#| tbl-cap: "Efecto de C sobre el desempeño, la brecha y el número de vectores de soporte."
+tabla(barrido)
+```
+
+```{python}
+#| echo: false
+#| label: fig-barrido
+#| fig-cap: "Exactitud según C. Con C grande la frontera se pega a los datos y la brecha se abre."
+fig, ax = plt.subplots(figsize=(7, 3.4))
+ax.plot(barrido["C"], barrido["entrenamiento"], "-o", color=GRIS, lw=2, label="entrenamiento")
+ax.plot(barrido["C"], barrido["prueba"], "-s", color=AZUL, lw=2.5, label="prueba")
+ax.axhline(base_te, color=ROJO, ls=":", lw=1.5, label="tasa base")
+ax.axvline(C_MEJOR, color=VERDE, ls="--", lw=1.5)
+for c, p in zip(barrido["C"], barrido["prueba"]):
+    ax.text(c, p + 0.008, f"{p:.3f}", ha="center", fontsize=7, color=AZUL)
+ax.set(xscale="log", xlabel="C (penalización por invadir el margen)", ylabel="exactitud")
+ax.legend(frameon=False, loc="upper left"); ax.grid(alpha=0.2)
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| echo: false
+fila_min, fila_max = barrido.iloc[0], barrido.iloc[-1]
+texto(f"El código eligió **C = {C_MEJOR:g}**. Lea la @tbl-barrido de arriba abajo: "
+      f"con **C = {fila_min['C']:g}** el margen es tan ancho que casi todas las transacciones "
+      f"son vectores de soporte (**{int(fila_min['vectores de soporte'])}**) y el modelo queda "
+      f"corto; con **C = {fila_max['C']:g}** el margen se angosta, quedan "
+      f"**{int(fila_max['vectores de soporte'])}** vectores de soporte y la brecha sube a "
+      f"**{fila_max['brecha']:+.3f}**.\n\n"
+      f"**Cuidado con la dirección:** al revés que en la regularización, aquí **C grande "
+      f"significa MENOS regularización**. Es la misma C de `LogisticRegression`, donde "
+      f"poníamos `C=1e12` justamente para apagarla.")
+```
+
+# Los vectores de soporte
+
+```{python}
+#| echo: false
+#| label: fig-soporte
+#| fig-cap: "Las transacciones que sostienen la frontera, marcadas con círculo negro. El resto podría borrarse sin mover el modelo."
+fig, ax = plt.subplots(figsize=(7, 3.8))
+zonas(ax, modelo_d, Xtr_ds, ytr_d, "", soporte=True)
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| echo: false
+n_sv, n_tr = int(modelo_d.n_support_.sum()), len(ytr_d)
+texto(f"De las **{n_tr}** transacciones de entrenamiento, solo **{n_sv}** "
+      f"(el {100*n_sv/n_tr:.1f} %) son **vectores de soporte**: las que están sobre el borde "
+      f"o dentro del margen. Las demás podrían borrarse de la base y la frontera no se "
+      f"movería un milímetro.\n\n"
+      f"Es lo contrario de K-NN, que necesita guardar a todos los clientes para poder predecir.")
+```
+
+# Resultados
+
+```{python}
+def metricas(modelo, X, y, etiqueta):
+    pred = modelo.predict(X)
+    return {"escenario": etiqueta, "n": len(y),
+            "tasa base": max(y.mean(), 1 - y.mean()),
+            "exactitud": accuracy_score(y, pred),
+            "precisión": precision_score(y, pred, zero_division=0),
+            "recall":    recall_score(y, pred, zero_division=0),
+            "F1":        f1_score(y, pred, zero_division=0)}
+
+tablero = pd.DataFrame([
+    metricas(modelo_d, Xtr_ds, ytr_d, "Determinista · entrenamiento"),
+    metricas(modelo_d, Xte_ds, yte_d, "Determinista · prueba"),
+    metricas(modelo_a, Xtr_as, ytr_a, "Aleatoria · entrenamiento"),
+    metricas(modelo_a, Xte_as, yte_a, "Aleatoria · prueba")])
+```
+
+```{python}
+#| echo: false
+#| label: tbl-tablero
+#| tbl-cap: "Métricas en los cuatro escenarios, con el C elegido por el código."
+tabla(tablero)
+```
+
+```{python}
+#| echo: false
+#| label: fig-tablero
+#| fig-cap: "Métricas por escenario. Panel (a): partición del profesor. Panel (b): partición del estudiante."
+METR = ["exactitud", "precisión", "recall", "F1"]
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.4), sharey=True)
+for ax, (i_tr, i_te), titulo in zip(axes, [(0, 1), (2, 3)],
+                                     ["(a) determinista", f"(b) aleatoria, semilla {MI_SEMILLA}"]):
+    x = np.arange(len(METR))
+    b1 = ax.bar(x - 0.18, tablero.loc[i_tr, METR].astype(float), 0.36, color=GRIS, label="entrenamiento")
+    b2 = ax.bar(x + 0.18, tablero.loc[i_te, METR].astype(float), 0.36, color=AZUL, label="prueba")
+    etiquetar(ax, b1, tam=5); etiquetar(ax, b2, tam=5)
+    ax.axhline(tablero.loc[i_te, "tasa base"], color=ROJO, ls=":", lw=1.2)
+    ax.set_xticks(x, METR, fontsize=6); ax.set_ylim(0, 1.15)
+    ax.set_title(titulo, fontsize=8, loc="left"); ax.grid(axis="y", alpha=0.2)
+axes[0].set_ylabel("valor de la métrica")
+axes[0].legend(frameon=False, fontsize=6, ncol=2, loc="upper right")
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+#| echo: false
+def matriz(modelo, X, y, titulo):
+    cm = confusion_matrix(y, modelo.predict(X))
+    texto(f"**Matriz de confusión · {titulo}**\n\n"
+          f"| | **pred. legítima** | **pred. fraude** | **total** |\n"
+          f"|--:|:--:|:--:|:--:|\n"
+          f"| **real legítima** | {cm[0,0]} | {cm[0,1]} | {cm[0].sum()} |\n"
+          f"| **real fraude** | {cm[1,0]} | {cm[1,1]} | {cm[1].sum()} |\n"
+          f"| **total** | {cm[:,0].sum()} | {cm[:,1].sum()} | {cm.sum()} |")
+    return cm
+
+cm_d = matriz(modelo_d, Xte_ds, yte_d, "partición determinista, conjunto de prueba")
+texto(f"De los **{cm_d[1].sum()}** fraudes reales el modelo detecta **{cm_d[1,1]}** y deja "
+      f"pasar **{cm_d[1,0]}**; además bloquea **{cm_d[0,1]}** transacciones legítimas. "
+      f"En fraude los dos errores cuestan, pero de forma muy distinta: un fraude no detectado "
+      f"es dinero perdido, mientras una transacción legítima bloqueada es un cliente molesto. "
+      f"La brecha entrenamiento-prueba es "
+      f"**{tablero.loc[0, 'exactitud'] - tablero.loc[1, 'exactitud']:+.3f}**.")
+
+cm_a = matriz(modelo_a, Xte_as, yte_a,
+              f"partición aleatoria (semilla {MI_SEMILLA}), conjunto de prueba")
+texto(f"Con mi partición, de los **{cm_a[1].sum()}** fraudes reales el modelo detecta "
+      f"**{cm_a[1,1]}** y deja pasar **{cm_a[1,0]}**; además bloquea **{cm_a[0,1]}** "
+      f"transacciones legítimas. La brecha entrenamiento-prueba es "
+      f"**{tablero.loc[2, 'exactitud'] - tablero.loc[3, 'exactitud']:+.3f}**.")
+```
+
+# Cierre
+
+```{python}
+#| echo: false
+#| label: tbl-resumen
+#| tbl-cap: "Resumen del laboratorio."
+resumen = pd.DataFrame({"concepto": [
+    "Transacciones", "Entrenamiento / prueba", "Tasa base (prueba)",
+    "SVM lineal (prueba)", "SVM RBF (prueba)", "C elegido",
+    "Vectores de soporte", f"Exactitud aleatoria, semilla {MI_SEMILLA} (prueba)"],
+    "valor": [f"{len(datos)}", f"{len(ytr_d)} / {len(yte_d)}", f"{base_te:.3f}",
+              f"{acc_lin:.3f}", f"{acc_rbf:.3f}", f"{C_MEJOR:g}",
+              f"{n_sv} de {n_tr}", f"{tablero.loc[3, 'exactitud']:.3f}"]})
+tabla(resumen)
+```
+
+::: {.callout-note title="Lo que usted entrega"}
+1. Ponga en `MI_SEMILLA` los dos últimos dígitos de su código.
+2. Renderice a **PDF** con el código visible.
+3. Responda al final:
+
+    a. ¿Por qué el kernel lineal iguala la tasa base? Explíquelo mirando el panel (a) de la @fig-explorar.
+    b. ¿Qué C eligió el barrido y qué pasa con los vectores de soporte cuando C crece (@tbl-barrido)?
+    c. En la @fig-soporte, ¿qué proporción de transacciones sostiene la frontera? ¿Qué implica eso para guardar datos en producción?
+    d. Con su matriz: ¿subiría o bajaría el umbral de alerta del banco? Justifique con el costo de cada error.
+:::
+
+# Respuestas
+
+Todas las cifras de esta sección se calculan en el propio documento (no se copian a mano), así que coinciden con las tablas y figuras de arriba. Las exactitudes, precisiones, *recall* y F1 son proporciones adimensionales en $[0, 1]$ y se reportan con 3 decimales; los porcentajes con 1 decimal; los montos en miles de pesos (COP) con 1 decimal.
+
+## a. ¿Por qué el kernel lineal iguala la tasa base?
+
+```{python}
+pred_lin_d = lineal.predict(Xte_ds)
+lineal_a   = SVC(kernel="linear", C=1).fit(Xtr_as, ytr_a)
+pred_lin_a = lineal_a.predict(Xte_as)
+base_te_a  = max(yte_a.mean(), 1 - yte_a.mean())
+
+verif_lineal = pd.DataFrame([
+    {"partición": "Determinista", "alertas de fraude (prueba)": int(pred_lin_d.sum()),
+     "exactitud lineal": lineal.score(Xte_ds, yte_d), "tasa base": base_te,
+     "vectores de soporte": int(lineal.n_support_.sum())},
+    {"partición": f"Aleatoria (semilla {MI_SEMILLA})",
+     "alertas de fraude (prueba)": int(pred_lin_a.sum()),
+     "exactitud lineal": lineal_a.score(Xte_as, yte_a), "tasa base": base_te_a,
+     "vectores de soporte": int(lineal_a.n_support_.sum())}])
+```
+
+```{python}
+#| echo: false
+#| label: tbl-verif-lineal
+#| tbl-cap: "Verificación: el SVM lineal no emite ninguna alerta de fraude en prueba."
+tabla(verif_lineal)
+```
+
+```{python}
+#| echo: false
+p_ext = prop.iloc[[0, -1]].mean()
+p_cen = prop.iloc[1:-1].mean()
+texto(f"En el panel (a) de la @fig-explorar los fraudes (rojos) forman **dos franjas "
+      f"verticales**, una a la izquierda (montos de {datos['monto'].min():.1f} a "
+      f"{prop.index[0].right:.1f} miles de pesos, con {100*prop.iloc[0]:.1f} % de fraude) y otra a "
+      f"la derecha (montos por encima de {prop.index[-1].left:.1f} miles de pesos, con "
+      f"{100*prop.iloc[-1]:.1f} % de fraude), mientras las legítimas (azules) ocupan el **centro**, "
+      f"donde el fraude cae a {100*p_cen:.1f} % en promedio. La hora no separa nada: ambas clases "
+      f"cubren de 0 h a 24 h.\n\n"
+      f"Un SVM lineal solo puede trazar **una recta** $w_1 x_1 + w_2 x_2 + b = 0$, que deja un "
+      f"semiplano para cada clase. Para aislar el centro haría falta cortar dos veces el eje del "
+      f"monto, y una recta corta una sola vez: cualquier recta que deje los fraudes de la "
+      f"izquierda de un lado deja también del mismo lado a las legítimas del centro, o a los "
+      f"fraudes de la derecha del otro. Como ninguna recta comete menos errores que predecir "
+      f"siempre «legítima», la solución de margen máximo con C = 1 manda **todo** el plano a la clase mayoritaria "
+      f"(legítima): la @tbl-verif-lineal muestra **{int(pred_lin_d.sum())}** alertas de "
+      f"fraude en la partición determinista y **{int(pred_lin_a.sum())}** en la mía. Por eso la "
+      f"exactitud es exactamente la proporción de legítimas en prueba: "
+      f"**{lineal.score(Xte_ds, yte_d):.3f} = {base_te:.3f}** (determinista) y "
+      f"**{lineal_a.score(Xte_as, yte_a):.3f} = {base_te_a:.3f}** (semilla {MI_SEMILLA}). "
+      f"Además, casi todo el entrenamiento queda como vector de soporte "
+      f"({int(lineal.n_support_.sum())} de {n_tr}), señal de que el margen no logró apoyarse en "
+      f"ninguna frontera real. El kernel RBF, en cambio, sí dibuja las dos fronteras "
+      f"(@fig-zonas, panel (b)) y sube a **{acc_rbf:.3f}**.")
+```
+
+## b. ¿Qué C eligió el barrido y qué pasa con los vectores de soporte cuando C crece?
+
+```{python}
+barrido_a = pd.DataFrame([
+    {"C": c,
+     "entrenamiento": SVC(kernel="rbf", C=c).fit(Xtr_as, ytr_a).score(Xtr_as, ytr_a),
+     "prueba":        SVC(kernel="rbf", C=c).fit(Xtr_as, ytr_a).score(Xte_as, yte_a),
+     "vectores de soporte": int(SVC(kernel="rbf", C=c).fit(Xtr_as, ytr_a).n_support_.sum())}
+    for c in C_CANDIDATOS])
+barrido_a["brecha"] = barrido_a["entrenamiento"] - barrido_a["prueba"]
+C_MEJOR_A = float(barrido_a.loc[barrido_a["prueba"].idxmax(), "C"])
+```
+
+```{python}
+#| echo: false
+#| label: tbl-barrido-a
+#| tbl-cap: "Validación del barrido de C con la partición aleatoria (semilla 65)."
+tabla(barrido_a)
+```
+
+```{python}
+#| echo: false
+sv = barrido["vectores de soporte"].tolist()
+sv_a = barrido_a["vectores de soporte"].tolist()
+texto(f"El barrido eligió **C = {C_MEJOR:g}**, que da la mayor exactitud de prueba "
+      f"(**{barrido['prueba'].max():.3f}**) con brecha entrenamiento-prueba de "
+      f"**{barrido.loc[barrido['prueba'].idxmax(), 'brecha']:+.3f}**: es el punto donde el modelo "
+      f"ya aprendió las dos fronteras pero todavía no se pega al ruido.\n\n"
+      f"Cuando C crece, los vectores de soporte **disminuyen de forma monótona**: "
+      f"{' → '.join(str(v) for v in sv)} para C = "
+      f"{', '.join(f'{c:g}' for c in C_CANDIDATOS)} (de {100*sv[0]/n_tr:.1f} % a "
+      f"{100*sv[-1]/n_tr:.1f} % de las {n_tr} transacciones de entrenamiento). La razón es la "
+      f"función objetivo $\\tfrac{{1}}{{2}}\\lVert w\\rVert^2 + C\\sum_i \\xi_i$: C es el precio "
+      f"de cada punto que invade el margen ($\\xi_i > 0$). Con C pequeño invadir es barato, el "
+      f"margen se ensancha y casi todos los puntos quedan dentro de él (y cada punto dentro del "
+      f"margen es vector de soporte); con C grande invadir es caro, el margen se angosta y solo "
+      f"los puntos pegados a la frontera la sostienen. El costo es el sobreajuste: la exactitud "
+      f"de entrenamiento sigue subiendo ({barrido['entrenamiento'].iloc[2]:.3f} → "
+      f"{barrido['entrenamiento'].iloc[-1]:.3f}) mientras la de prueba baja "
+      f"({barrido['prueba'].iloc[2]:.3f} → {barrido['prueba'].iloc[-1]:.3f}) y la brecha se "
+      f"abre hasta **{barrido['brecha'].iloc[-1]:+.3f}**.\n\n"
+      f"**Validación con mi semilla ({MI_SEMILLA}):** la @tbl-barrido-a repite el barrido "
+      f"sobre mi partición y elige el mismo **C = {C_MEJOR_A:g}** (prueba "
+      f"**{barrido_a['prueba'].max():.3f}**), con la misma tendencia en los vectores de soporte "
+      f"({' → '.join(str(v) for v in sv_a)}) y la brecha subiendo a "
+      f"**{barrido_a['brecha'].iloc[-1]:+.3f}** con C = {C_CANDIDATOS[-1]:g}. La conclusión no "
+      f"depende de cómo se parta la base.")
+```
+
+## c. ¿Qué proporción de transacciones sostiene la frontera y qué implica en producción?
+
+```{python}
+n_sv_a, n_tr_a = int(modelo_a.n_support_.sum()), len(ytr_a)
+soporte = pd.DataFrame([
+    {"partición": "Determinista", "entrenamiento": n_tr,
+     "vectores de soporte": n_sv, "legítimas": int(modelo_d.n_support_[0]),
+     "fraudes": int(modelo_d.n_support_[1]), "proporción (%)": 100 * n_sv / n_tr},
+    {"partición": f"Aleatoria (semilla {MI_SEMILLA})", "entrenamiento": n_tr_a,
+     "vectores de soporte": n_sv_a, "legítimas": int(modelo_a.n_support_[0]),
+     "fraudes": int(modelo_a.n_support_[1]), "proporción (%)": 100 * n_sv_a / n_tr_a}])
+
+# Comprobación: reentrenar SOLO con los vectores de soporte reproduce las predicciones.
+sv_idx = modelo_d.support_
+solo_sv = SVC(kernel="rbf", C=C_MEJOR).fit(Xtr_ds[sv_idx], ytr_d[sv_idx])
+coincidencia = (solo_sv.predict(Xte_ds) == modelo_d.predict(Xte_ds)).mean()
+```
+
+```{python}
+#| echo: false
+#| label: tbl-soporte
+#| tbl-cap: "Vectores de soporte del modelo final (C elegido) en cada partición."
+tabla(soporte, decimales=1)
+```
+
+```{python}
+#| echo: false
+texto(f"En la @fig-soporte la frontera la sostienen **{n_sv} de {n_tr}** transacciones de "
+      f"entrenamiento, es decir **{100*n_sv/n_tr:.1f} %** ({int(modelo_d.n_support_[0])} legítimas "
+      f"y {int(modelo_d.n_support_[1])} fraudes); con mi partición son **{n_sv_a} de {n_tr_a}** "
+      f"(**{100*n_sv_a/n_tr_a:.1f} %**). Son los puntos que quedan sobre el borde del margen o dentro "
+      f"de él, alrededor de las dos fronteras; el {100*(1 - n_sv/n_tr):.1f} % restante está lejos "
+      f"y su multiplicador $\\alpha_i$ vale cero.\n\n"
+      f"Lo comprobé: reentrenando el SVM **solo** con los {n_sv} vectores de soporte, las "
+      f"predicciones sobre las {len(yte_d)} transacciones de prueba coinciden en "
+      f"**{100*coincidencia:.1f} %** con las del modelo completo.\n\n"
+      f"**Implicación en producción:** la función de decisión es "
+      f"$f(x) = \\sum_{{i \\in SV}} \\alpha_i y_i K(x_i, x) + b$, así que para calificar una "
+      f"transacción nueva basta guardar los {n_sv} vectores de soporte con sus $\\alpha_i y_i$, "
+      f"el sesgo $b$, el $\\gamma$ del kernel y la media y desviación del `StandardScaler`; el "
+      f"modelo pesa alrededor de un tercio de la base y cada predicción calcula {n_sv} kernels "
+      f"en lugar de {n_tr}. Es lo contrario de K-NN, que debe guardar y recorrer todo el "
+      f"histórico. Dos matices: (1) la base completa se sigue necesitando para **reentrenar y "
+      f"auditar**, porque cuando cambie el comportamiento del fraude otros puntos pasarán a ser "
+      f"vectores de soporte; y (2) los vectores de soporte son transacciones reales, de modo que "
+      f"el archivo del modelo contiene datos de clientes y debe protegerse como tal.")
+```
+
+## d. Con su matriz: ¿subiría o bajaría el umbral de alerta?
+
+El SVM marca fraude cuando su puntaje `decision_function` supera el umbral, que por defecto es 0. Para validar la respuesta movemos ese umbral sobre **mi** partición (semilla 65) y contamos los dos errores. El costo del fraude no detectado se mide con el monto de esas transacciones, en miles de pesos (el monto se recupera como $10^{\text{log\_monto}}$).
+
+```{python}
+puntaje = modelo_a.decision_function(Xte_as)
+monto_te = 10 ** Xte_a[:, 0]                       # miles de pesos
+
+umbrales = pd.DataFrame([
+    {"umbral": u,
+     "alertas": int((puntaje > u).sum()),
+     "fraudes detectados": int(((puntaje > u) & (yte_a == 1)).sum()),
+     "fraudes no detectados (FN)": int(((puntaje <= u) & (yte_a == 1)).sum()),
+     "legítimas bloqueadas (FP)": int(((puntaje > u) & (yte_a == 0)).sum()),
+     "monto FN (miles)": monto_te[(puntaje <= u) & (yte_a == 1)].sum(),
+     "recall": recall_score(yte_a, (puntaje > u).astype(int), zero_division=0),
+     "precisión": precision_score(yte_a, (puntaje > u).astype(int), zero_division=0)}
+    for u in [-1.0, -0.5, -0.25, 0.0, 0.25, 0.5]])
+```
+
+```{python}
+#| echo: false
+#| label: tbl-umbral
+#| tbl-cap: "Efecto del umbral de alerta sobre los dos errores (partición aleatoria, semilla 65, prueba). Umbral 0 = modelo por defecto."
+u_tab = umbrales.copy()
+u_tab["umbral"] = u_tab["umbral"].map(lambda v: f"{v:+.2f}")
+u_tab["monto FN (miles)"] = u_tab["monto FN (miles)"].map(lambda v: f"{v:,.1f}")
+tabla(u_tab)
+```
+
+```{python}
+#| echo: false
+fila0  = umbrales[umbrales["umbral"] == 0.0].iloc[0]
+fila_b = umbrales[umbrales["umbral"] == -0.5].iloc[0]
+fila_s = umbrales[umbrales["umbral"] == 0.5].iloc[0]
+monto_fn_medio = fila0["monto FN (miles)"] / max(fila0["fraudes no detectados (FN)"], 1)
+ahorro_fp = int(fila0["legítimas bloqueadas (FP)"]) - int(fila_s["legítimas bloqueadas (FP)"])
+frase_fp = (f"sin evitar ni un solo bloqueo (siguen siendo {int(fila_s['legítimas bloqueadas (FP)'])})"
+            if ahorro_fp == 0 else f"para ahorrar apenas {ahorro_fp} bloqueos")
+texto(f"Con mi matriz (umbral 0, semilla {MI_SEMILLA}): de los **{cm_a[1].sum()}** fraudes "
+      f"reales el modelo detecta **{cm_a[1,1]}** y deja pasar **{cm_a[1,0]}** "
+      f"(*recall* = **{fila0['recall']:.3f}**), y de las **{cm_a[0].sum()}** legítimas bloquea "
+      f"**{cm_a[0,1]}** ({100*cm_a[0,1]/cm_a[0].sum():.1f} % de las legítimas; precisión = "
+      f"**{fila0['precisión']:.3f}**). Los {cm_a[1,0]} fraudes no detectados suman "
+      f"**{fila0['monto FN (miles)']:,.1f} miles de pesos** que el banco pierde "
+      f"(en promedio {monto_fn_medio:,.1f} miles de pesos cada uno).\n\n"
+      f"**Bajaría el umbral de alerta.** Los dos errores no cuestan lo mismo: un falso negativo "
+      f"es dinero perdido de forma irreversible (el monto completo, más contracargos y riesgo "
+      f"reputacional), mientras un falso positivo es un cliente molesto que se resuelve con una "
+      f"verificación (SMS, llamada o aprobación en la app) y cuyo costo es acotado. Si un fraude "
+      f"perdido cuesta más que una legítima bloqueada, conviene aceptar más alertas a cambio de "
+      f"perder menos fraudes. La @tbl-umbral lo cuantifica: al bajar el umbral de 0 a "
+      f"−0.50 los fraudes no detectados pasan de **{int(fila0['fraudes no detectados (FN)'])}** a "
+      f"**{int(fila_b['fraudes no detectados (FN)'])}** y el monto perdido de "
+      f"**{fila0['monto FN (miles)']:,.1f}** a **{fila_b['monto FN (miles)']:,.1f} miles de pesos**, "
+      f"a cambio de pasar de **{int(fila0['legítimas bloqueadas (FP)'])}** a "
+      f"**{int(fila_b['legítimas bloqueadas (FP)'])}** legítimas bloqueadas (*recall* "
+      f"{fila0['recall']:.3f} → {fila_b['recall']:.3f}). Subir el umbral a +0.50 hace lo "
+      f"contrario y es la decisión equivocada: los fraudes perdidos suben a "
+      f"**{int(fila_s['fraudes no detectados (FN)'])}** "
+      f"(**{fila_s['monto FN (miles)']:,.1f} miles de pesos**) {frase_fp}.\n\n"
+      f"Hasta dónde bajarlo depende de la razón de costos: el umbral óptimo es el que minimiza "
+      f"$\\text{{costo}} = \\text{{FN}} \\cdot c_{{FN}} + \\text{{FP}} \\cdot c_{{FP}}$, y el banco "
+      f"debe fijarlo con un conjunto de validación (no con este de prueba, que solo ilustra la "
+      f"dirección) y con su propio $c_{{FP}}$ (costo operativo de cada verificación y de la "
+      f"fricción con el cliente). Mientras el monto medio perdido por fraude "
+      f"({monto_fn_medio:,.1f} miles de pesos) sea mucho mayor que el costo de molestar a un "
+      f"cliente, la dirección es bajar el umbral.")
+```
